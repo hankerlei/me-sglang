@@ -36,7 +36,6 @@ from sglang.srt.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
-from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -394,52 +393,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 ):
                     shared_output = self._forward_shared_experts(hidden_states)
 
-                pre_combine_hook_handle.remove()
-
-            def _post_combine_hook(
-                dispatcher: BaseDispatcher, hidden_states: torch.Tensor
-            ):
-                dispatcher.clear_overlap_args()
-                self.experts.clear_overlap_args()
-                post_combine_hook_handle.remove()
-
-            post_dispatch_hook_handle = (
-                self.experts.dispatcher.register_post_dispatch_hook(_post_dispatch_hook)
-            )
-            pre_combine_hook_handle = self.experts.dispatcher.register_pre_combine_hook(
-                _pre_combine_hook
-            )
-            post_combine_hook_handle = (
-                self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
-            )
-        elif envs.SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO.get():
-            # On GB200: Shared experts overlapped on alt_stream, down gemm overlapped with DeepEP Combine
-
-            def _post_dispatch_hook(
-                dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
-            ):
-
-                combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
-                )
-                dispatcher.set_overlap_args(
-                    combine_overlap_args=combine_overlap_args,
-                    meta_overlap_args=meta_overlap_args,
-                )
-                self.experts.set_overlap_args(
-                    down_gemm_overlap_args=down_gemm_overlap_args,
-                    meta_overlap_args=meta_overlap_args,
-                )
-
-                post_dispatch_hook_handle.remove()
-
-            def _pre_combine_hook(
-                dispatcher: BaseDispatcher, combine_input: CombineInput
-            ):
-                if (
-                    e := dispatcher.meta_overlap_args.get("record_event_after_down")
-                ) is not None:
-                    e.record()
                 pre_combine_hook_handle.remove()
 
             def _post_combine_hook(
