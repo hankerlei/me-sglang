@@ -2733,6 +2733,7 @@ class DeepseekV2AttentionMLA(nn.Module):
         k_shape = (k_nope.shape[0], self.num_local_heads, self.qk_head_dim)
         if (
             _is_cuda
+            or _is_musa
             and (self.num_local_heads == 128)
             and (self.qk_nope_head_dim == 128)
             and (self.qk_rope_head_dim == 64)
