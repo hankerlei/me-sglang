@@ -29,6 +29,8 @@ from typing import (
 )
 
 import torch
+import triton
+import triton.language as tl
 
 try:
     from triton_kernels.routing import GatherIndx, RoutingData, ScatterIndx, routing
@@ -445,7 +447,122 @@ def apply_topk_weights_cpu(need_apply, topk_weights, inputs):
     return inputs, topk_weights
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=not _is_musa)
+@triton.autotune(
+    configs=[
+        triton.Config({}, num_warps=1, num_stages=1),
+        triton.Config({}, num_warps=1, num_stages=2),
+        triton.Config({}, num_warps=2, num_stages=1),
+        triton.Config({}, num_warps=2, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=1),
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=3),
+        triton.Config({}, num_warps=8, num_stages=1),
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({}, num_warps=16, num_stages=1),
+        triton.Config({}, num_warps=16, num_stages=2),
+        triton.Config({}, num_warps=16, num_stages=3),
+        triton.Config({}, num_warps=32, num_stages=1),
+        triton.Config({}, num_warps=32, num_stages=2),
+    ],
+    key=["num_tokens", "num_experts"],
+)
+@triton.jit
+def topk_softmax_kernel(
+    gating_output_ptr,
+    selected_expert_ptr,
+    moe_weights_ptr,
+    renormalize_flag,
+    num_experts,
+    num_tokens,  # kept for autotune key
+    K: tl.constexpr,
+    BLOCK_WIDTH_SIZE_UP: tl.constexpr,
+):
+    curr_row_idx = tl.program_id(0)
+
+    FLOAT_MINIMUM = -10000.0
+    LOG2E = 1.4426950408889634
+
+    weights_local_final = tl.zeros((16,), dtype=tl.float32)
+    selected_local_final = tl.zeros((16,), dtype=tl.int32)
+
+    offset = tl.arange(0, BLOCK_WIDTH_SIZE_UP)
+    k_offset = tl.arange(0, 16)
+    mask_expert = offset < num_experts
+    mask_topk = k_offset < K
+
+    row_offset = curr_row_idx * num_experts
+
+    gating_output = tl.load(
+        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+    )
+
+    row_max = tl.max(gating_output, axis=0)
+    gating_output = tl.exp2((gating_output - row_max) * LOG2E)
+    row_sum = tl.sum(gating_output, axis=0)
+    inv_row_sum = 1.0 / row_sum
+    gating_choice = gating_output * inv_row_sum
+    gating_choice = tl.where(mask_expert, gating_choice, FLOAT_MINIMUM)
+    gating_choice = tl.cast(gating_choice, tl.float16)
+
+    weights_selected_sum = 0.0
+
+    for k_idx in range(K):
+        top_k_index = tl.argmax(gating_choice, axis=0)
+
+        top_k_logit = tl.load(
+            gating_output_ptr + row_offset + top_k_index,
+            mask=top_k_index < num_experts,
+            other=FLOAT_MINIMUM,
+        )
+        top_k_value = tl.exp(top_k_logit - row_max) * inv_row_sum
+
+        weights_local_final = tl.where(
+            k_offset == k_idx, top_k_value, weights_local_final
+        )
+        selected_local_final = tl.where(
+            k_offset == k_idx, top_k_index, selected_local_final
+        )
+        weights_selected_sum += top_k_value
+
+        gating_choice = tl.where(
+            offset == top_k_index,
+            FLOAT_MINIMUM,
+            gating_choice,
+        )
+        gating_choice = tl.cast(gating_choice, tl.float16)
+
+    if renormalize_flag:
+        weights_local_final = weights_local_final / weights_selected_sum
+
+    tl.store(
+        moe_weights_ptr + curr_row_idx * K + k_offset,
+        weights_local_final,
+        mask=mask_topk,
+    )
+    tl.store(
+        selected_expert_ptr + curr_row_idx * K + k_offset,
+        selected_local_final,
+        mask=mask_topk,
+    )
+
+
+def softmax_topk_triton(topk_weights, topk_indices, gating_output, topk, renormalize):
+    num_tokens, num_experts = gating_output.shape
+    block_width_up = triton.next_power_of_2(num_experts)
+    grid = (num_tokens,)
+    topk_softmax_kernel[grid](
+        gating_output,
+        topk_indices,
+        topk_weights,
+        renormalize,
+        num_experts,
+        num_tokens,
+        K=topk,
+        BLOCK_WIDTH_SIZE_UP=block_width_up,
+    )
+
+
 def fused_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -466,12 +583,21 @@ def fused_topk(
     topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
 
     if scoring_func == "softmax":
-        topk_softmax(
-            topk_weights,
-            topk_ids,
-            gating_output,
-            renormalize,
-        )
+        if not _is_musa:
+            topk_softmax(
+                topk_weights,
+                topk_ids,
+                gating_output,
+                renormalize,
+            )
+        else:
+            softmax_topk_triton(
+                topk_weights,
+                topk_ids,
+                gating_output,
+                topk,
+                renormalize,
+            )
     elif scoring_func == "sigmoid":
         topk_sigmoid(
             topk_weights,
@@ -483,8 +609,12 @@ def fused_topk(
     else:
         raise ValueError(f"Invalid scoring function: {scoring_func}")
 
-    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
-    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+    if (expert_location_dispatch_info is not None) or (
+        num_token_non_padded is not None
+    ):
+        topk_ids = _biased_grouped_topk_postprocess(
+            topk_ids, expert_location_dispatch_info, num_token_non_padded
+        )
     return topk_weights, topk_ids
 
 
