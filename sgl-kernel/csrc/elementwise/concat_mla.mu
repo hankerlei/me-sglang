@@ -82,7 +82,6 @@ inline void check_tensor(const at::Tensor& t, int64_t shape0, int64_t shape1, in
   TORCH_CHECK_EQ(t.size(1), shape1);
   TORCH_CHECK_EQ(t.size(2), shape2);
   TORCH_CHECK_EQ(t.dtype(), dtype);
-  TORCH_CHECK(t.device().is_cuda());
   TORCH_CHECK_EQ(((int64_t)t.data_ptr()) % 16, 0);  // alignment
 }
 
@@ -182,7 +181,6 @@ inline void check_tensor_concat_mla_absorb_q(const at::Tensor& t, int64_t shape2
   TORCH_CHECK_EQ(t.size(2), shape2);
   TORCH_CHECK_EQ(t.stride(2), 1);
   TORCH_CHECK_EQ(t.dtype(), at::kBFloat16);
-  TORCH_CHECK(t.device().is_cuda());
   TORCH_CHECK_EQ(((int64_t)t.data_ptr()) % 16, 0);  // alignment
 }
 
