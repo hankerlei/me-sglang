@@ -468,7 +468,7 @@ def apply_topk_weights_cpu(need_apply, topk_weights, inputs):
     key=["num_tokens", "num_experts"],
 )
 @triton.jit
-def topk_softmax_kernel(
+def topk_softmax_triton_kernel(
     gating_output_ptr,
     selected_expert_ptr,
     moe_weights_ptr,
@@ -547,15 +547,178 @@ def topk_softmax_kernel(
     )
 
 
-def softmax_topk_triton(topk_weights, topk_indices, gating_output, topk, renormalize):
+def topk_softmax_triton(topk_weights, topk_indices, gating_output, topk, renormalize):
     num_tokens, num_experts = gating_output.shape
     block_width_up = triton.next_power_of_2(num_experts)
     grid = (num_tokens,)
-    topk_softmax_kernel[grid](
+    topk_softmax_triton_kernel[grid](
         gating_output,
         topk_indices,
         topk_weights,
         renormalize,
+        num_experts,
+        num_tokens,
+        K=topk,
+        BLOCK_WIDTH_SIZE_UP=block_width_up,
+    )
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({}, num_warps=1, num_stages=1),
+        triton.Config({}, num_warps=1, num_stages=2),
+        triton.Config({}, num_warps=2, num_stages=1),
+        triton.Config({}, num_warps=2, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=1),
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=3),
+        triton.Config({}, num_warps=8, num_stages=1),
+        triton.Config({}, num_warps=8, num_stages=2),
+        triton.Config({}, num_warps=8, num_stages=3),
+        triton.Config({}, num_warps=16, num_stages=1),
+        triton.Config({}, num_warps=16, num_stages=2),
+        triton.Config({}, num_warps=16, num_stages=3),
+        triton.Config({}, num_warps=32, num_stages=1),
+        triton.Config({}, num_warps=32, num_stages=2),
+    ],
+    key=["num_tokens", "num_experts"],
+)
+@triton.jit
+def topk_sigmoid_triton_kernel(
+    gating_output_ptr,
+    selected_expert_ptr,
+    moe_weights_ptr,
+    renormalize_flag,
+    correction_bias_ptr,
+    has_correction_bias,
+    num_experts,
+    num_tokens,  # kept for autotune key
+    K: tl.constexpr,
+    BLOCK_WIDTH_SIZE_UP: tl.constexpr,
+):
+    curr_row_idx = tl.program_id(0)
+
+    FLOAT_MINIMUM = -10000.0
+    LOG2E = 1.4426950408889634
+
+    weights_local_final = tl.zeros((16,), dtype=tl.float32)
+    selected_local_final = tl.zeros((16,), dtype=tl.int32)
+
+    offset = tl.arange(0, BLOCK_WIDTH_SIZE_UP)
+    k_offset = tl.arange(0, 16)
+    mask_expert = offset < num_experts
+    mask_topk = k_offset < K
+
+    row_offset = curr_row_idx * num_experts
+
+    gating_output = tl.load(
+        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+    )
+
+    if has_correction_bias:
+        correction_bias = tl.load(
+            correction_bias_ptr + offset, mask=mask_expert, other=0.0
+        )
+        gating_output = gating_output + correction_bias
+
+    # For numerical stability, we can compute sigmoid as:
+    # For x >= 0: sigmoid = 1 / (1 + exp(-x))
+    # For x < 0: sigmoid = exp(x) / (1 + exp(x))
+    # This avoids overflow for large positive x
+
+    # Compute negative x for exp(-x) when x >= 0
+    is_positive = gating_output >= 0
+    neg_x = tl.where(is_positive, -gating_output, gating_output)
+    exp_neg_x = tl.exp2(neg_x * LOG2E)
+
+    sigmoid_vals = tl.where(
+        is_positive,
+        1.0 / (1.0 + exp_neg_x),  # For x >= 0: 1/(1+exp(-x))
+        exp_neg_x / (1.0 + exp_neg_x),  # For x < 0: exp(x)/(1+exp(x))
+    )
+
+    sigmoid_vals = tl.where(mask_expert, sigmoid_vals, FLOAT_MINIMUM)
+    sigmoid_vals = tl.cast(sigmoid_vals, tl.float16)
+
+    weights_selected_sum = 0.0
+
+    for k_idx in range(K):
+        top_k_index = tl.argmax(sigmoid_vals, axis=0)
+
+        top_k_logit = tl.load(
+            gating_output_ptr + row_offset + top_k_index,
+            mask=top_k_index < num_experts,
+            other=FLOAT_MINIMUM,
+        )
+
+        if has_correction_bias:
+            top_k_correction = tl.load(
+                correction_bias_ptr + top_k_index,
+                mask=top_k_index < num_experts,
+                other=0.0,
+            )
+            top_k_logit_corrected = top_k_logit + top_k_correction
+        else:
+            top_k_logit_corrected = top_k_logit
+
+        if top_k_logit_corrected >= 0:
+            exp_neg_val = tl.exp2(-top_k_logit_corrected * LOG2E)
+            top_k_value = 1.0 / (1.0 + exp_neg_val)
+        else:
+            exp_val = tl.exp2(top_k_logit_corrected * LOG2E)
+            top_k_value = exp_val / (1.0 + exp_val)
+
+        weights_local_final = tl.where(
+            k_offset == k_idx, top_k_value, weights_local_final
+        )
+        selected_local_final = tl.where(
+            k_offset == k_idx, top_k_index, selected_local_final
+        )
+        weights_selected_sum += top_k_value
+
+        sigmoid_vals = tl.where(
+            offset == top_k_index,
+            FLOAT_MINIMUM,
+            sigmoid_vals,
+        )
+        sigmoid_vals = tl.cast(sigmoid_vals, tl.float16)
+
+    if renormalize_flag:
+        weights_local_final = weights_local_final / weights_selected_sum
+
+    tl.store(
+        moe_weights_ptr + curr_row_idx * K + k_offset,
+        weights_local_final,
+        mask=mask_topk,
+    )
+    tl.store(
+        selected_expert_ptr + curr_row_idx * K + k_offset,
+        selected_local_final,
+        mask=mask_topk,
+    )
+
+
+def topk_sigmoid_triton(
+    topk_weights,
+    topk_indices,
+    gating_output,
+    topk,
+    renormalize,
+    correction_bias,
+):
+    num_tokens, num_experts = gating_output.shape
+    block_width_up = triton.next_power_of_2(num_experts)
+    grid = (num_tokens,)
+
+    has_correction_bias = correction_bias is not None
+
+    topk_sigmoid_triton_kernel[grid](
+        gating_output,
+        topk_indices,
+        topk_weights,
+        renormalize,
+        correction_bias,
+        has_correction_bias,
         num_experts,
         num_tokens,
         K=topk,
@@ -591,7 +754,7 @@ def fused_topk(
                 renormalize,
             )
         else:
-            softmax_topk_triton(
+            topk_softmax_triton(
                 topk_weights,
                 topk_ids,
                 gating_output,
@@ -599,13 +762,23 @@ def fused_topk(
                 renormalize,
             )
     elif scoring_func == "sigmoid":
-        topk_sigmoid(
-            topk_weights,
-            topk_ids,
-            gating_output,
-            renormalize,
-            correction_bias,
-        )
+        if not _is_musa:
+            topk_sigmoid(
+                topk_weights,
+                topk_ids,
+                gating_output,
+                renormalize,
+                correction_bias,
+            )
+        else:
+            topk_sigmoid_triton(
+                topk_weights,
+                topk_ids,
+                gating_output,
+                topk,
+                renormalize,
+                correction_bias,
+            )
     else:
         raise ValueError(f"Invalid scoring function: {scoring_func}")
 
