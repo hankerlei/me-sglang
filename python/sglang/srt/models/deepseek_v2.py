@@ -910,23 +910,17 @@ class DeepseekV2MoE(nn.Module):
             hidden_states,
             topk_output,
         )
-        if _use_musa_fused_kernel and shared_output is not None:
-            final_hidden_states = musa_fused_mul_add(
-                final_hidden_states,
-                shared_output,
-                self.routed_scaling_factor,
-                accurate=False,  # set to true if meets precision problem
-            )
-        else:
-            if (
-                not _is_cuda
-                and not _use_aiter
-                or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-            ):
-                # fused in biased_grouped_topk so we can skip here
-                final_hidden_states *= self.routed_scaling_factor
-            if shared_output is not None:
-                final_hidden_states += shared_output
+
+        if (
+            not _is_cuda
+            and not _use_aiter
+            and not _is_musa
+            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+        ):
+            # fused in biased_grouped_topk so we can skip here
+            final_hidden_states *= self.routed_scaling_factor
+        if shared_output is not None:
+            final_hidden_states += shared_output
         if (
             self.tp_size > 1
             and not should_allreduce_fusion
