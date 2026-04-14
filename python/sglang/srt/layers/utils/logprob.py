@@ -22,7 +22,7 @@ class InputLogprobsResult:
     input_top_logprobs_idx: Optional[List] = None
     input_token_ids_logprobs_val: Optional[List] = None
     input_token_ids_logprobs_idx: Optional[List] = None
-
+    mm_input_embeds: Optional[torch.Tensor] = None
 
 def compute_temp_top_p_normalized_logprobs(
     last_logits: torch.Tensor,
