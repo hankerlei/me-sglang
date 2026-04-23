@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.distributed import (
     GroupCoordinator,
     get_tensor_model_parallel_rank,
@@ -292,7 +293,11 @@ def initialize_dp_attention(
     # Trick to solve circular references
     from sglang.srt.layers.attention.nsa.utils import is_nsa_enable_prefill_cp
 
-    use_pynccl = True if is_nsa_enable_prefill_cp() else SYNC_TOKEN_IDS_ACROSS_TP
+    use_pynccl = (
+        is_nsa_enable_prefill_cp()
+        or SYNC_TOKEN_IDS_ACROSS_TP
+        or envs.SGLANG_ENABLE_ATTN_TP_PYNCCL.get()
+    )
     _ATTN_TP_GROUP = GroupCoordinator(
         [
             list(range(head, head + _ATTN_TP_SIZE))
