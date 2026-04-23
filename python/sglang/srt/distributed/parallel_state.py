@@ -61,6 +61,7 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _supports_custom_op = supports_custom_op()
+_is_attn_tp_pynccl = envs.SGLANG_ENABLE_ATTN_TP_PYNCCL.get()
 
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
@@ -273,6 +274,7 @@ class GroupCoordinator:
     ):
         # Set group info
         group_name = group_name or "anonymous"
+        self.group_name = group_name
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
 
@@ -682,7 +684,8 @@ class GroupCoordinator:
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        if _is_npu or not supports_custom_op():
+        use_attn_tp_pynccl = _is_attn_tp_pynccl and self.group_name == "attention_tp"
+        if _is_npu or use_attn_tp_pynccl or not supports_custom_op():
             self._reduce_scatter_tensor(output, input)
         else:
             torch.ops.sglang.reg_reduce_scatter_tensor(
@@ -1460,10 +1463,21 @@ def graph_capture(stream: Optional[torch.cuda.Stream] = None):
     in order to explicitly distinguish the kernels to capture
     from other kernels possibly launched on background in the default stream.
     """
+    from sglang.srt.layers.dp_attention import (
+        get_attention_tp_group,
+        get_attention_tp_size,
+    )
+
     with get_tp_group().graph_capture(
         stream=stream
     ) as context, get_pp_group().graph_capture(context):
-        yield context
+        attn_tp_context = (
+            get_attention_tp_group().graph_capture(context)
+            if get_attention_tp_size() > 1
+            else nullcontext()
+        )
+        with attn_tp_context:
+            yield context
 
 
 logger = logging.getLogger(__name__)

@@ -256,6 +256,7 @@ class Envs:
     SGLANG_USE_MUSA_FUSED_KERNEL = EnvBool(True)
     SGLANG_USE_MTT = EnvBool(False)
     SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
+    SGLANG_ENABLE_ATTN_TP_PYNCCL = EnvBool(False)
 
     # Quantization
     SGLANG_INT4_WEIGHT = EnvBool(False)
