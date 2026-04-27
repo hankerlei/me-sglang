@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
 
+    if not is_musa():
+        from deep_gemm.utils.layout import get_mn_major_tma_aligned_tensor  # noqa: F401
+
+
 _SANITY_CHECK = get_bool_env_var("SGLANG_DEEPGEMM_SANITY_CHECK")
 
 _is_musa = is_musa()
