@@ -20,11 +20,13 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     device_context,
     is_cpu,
+    is_musa,
     is_npu,
     next_power_of_2,
 )
 
 _is_npu = is_npu()
+_is_musa = is_musa()
 _use_cpu = is_cpu() and cpu_has_amx_support()
 
 # Maximum rows per Triton block for layernorm gated kernel
@@ -235,7 +237,10 @@ def _layer_norm_fwd(
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
+    kwargs = {"num_warps": min(max(BLOCK_N // 256, 1), 8)}
+    if _is_musa:
+        kwargs["num_warps"] = 4
+        kwargs["num_stages"] = 1
     # Calculate rows per block based on SM count
     rows_per_block = calc_rows_per_block(M, x.device)
     # Update grid to use rows_per_block
@@ -261,8 +266,8 @@ def _layer_norm_fwd(
             HAS_Z=z is not None,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
-            num_warps=num_warps,
             ACTIVATION=activation,
+            **kwargs,
         )
     return out, mean, rstd
 

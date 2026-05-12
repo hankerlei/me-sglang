@@ -191,6 +191,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     get_bool_env_var,
     get_cpu_ids_by_node,
+    get_device,
     init_custom_process_group,
     is_hip,
     is_host_cpu_arm64,
@@ -1586,6 +1587,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self,
         new_expert_location_metadata: ExpertLocationMetadata,
         update_layer_ids: List[int],
+        rebalance_experts_per_chunk: int,
     ):
         p2p_missing_logical_experts = self.expert_location_updater.update(
             self.model.routed_experts_weights_of_layer,
@@ -2325,7 +2327,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     def init_cublas(self):
         """We need to run a small matmul to init cublas. Otherwise, it will raise some errors later."""
         dtype = torch.float16
-        device = "cuda"
+        device = get_device()
         a = torch.ones((16, 16), dtype=dtype, device=device)
         b = torch.ones((16, 16), dtype=dtype, device=device)
         c = a @ b

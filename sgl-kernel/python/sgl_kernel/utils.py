@@ -18,6 +18,8 @@ from typing import Dict, Tuple
 
 import torch
 
+from sglang.srt.utils import is_musa
+
 _cache_buf: Dict[Tuple[str, torch.device], torch.Tensor] = {}
 
 
@@ -60,7 +62,9 @@ def is_arch_support_pdl() -> bool:
         return False
     try:
         device = torch.cuda.current_device()
-        major, _ = torch.cuda.get_device_capability(device)
+        major, minor = torch.cuda.get_device_capability(device)
+        if is_musa():
+            return major >= 4 and minor >= 3
     except Exception:
         return False
     return major >= 9

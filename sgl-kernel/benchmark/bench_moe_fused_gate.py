@@ -56,7 +56,7 @@ configs = [(sq,) for sq in seq_length_range]
 )
 def benchmark(seq_length, provider):
     dtype = torch.float32
-    device = torch.device("cuda")
+    device = get_device()
     num_experts, num_expert_group, topk_group, topk = 256, 8, 4, 8
 
     scores = torch.randn((seq_length, num_experts), device=device, dtype=dtype)

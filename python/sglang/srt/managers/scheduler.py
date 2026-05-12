@@ -625,7 +625,6 @@ class Scheduler(
         config_to_check = getattr(
             self.model_config.hf_config, "text_config", self.model_config.hf_config
         )
-
         if hasattr(config_to_check, "num_experts_per_tok"):
             initialize_moe_config(self.server_args)
 

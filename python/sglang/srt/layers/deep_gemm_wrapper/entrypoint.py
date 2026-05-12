@@ -11,16 +11,23 @@ from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
     DEEPGEMM_NEED_TMA_ALIGNED_SCALES,
     DEEPGEMM_SCALE_UE8M0,
     ENABLE_JIT_DEEPGEMM,
+    DEEPGEMM_BLOCK_M,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils import is_musa
 
 logger = logging.getLogger(__name__)
 
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
-    from deep_gemm.utils.layout import get_mn_major_tma_aligned_tensor  # noqa: F401
+
+    if not is_musa():
+        from deep_gemm.utils.layout import get_mn_major_tma_aligned_tensor  # noqa: F401
+
 
 _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
+
+_is_musa = is_musa()
 
 
 # TODO maybe rename these functions
@@ -57,6 +64,15 @@ def grouped_gemm_nt_f8f8bf16_masked(
                 fp4_kwargs["recipe_a"] = recipe_a
             if recipe_b is not None:
                 fp4_kwargs["recipe_b"] = recipe_b
+            kwargs = {}
+            if overlap_args is not None:
+                kwargs = {
+                    "enable_overlap": True,
+                    "signal": overlap_args.signal,
+                }
+                # XXX (MUSA): max_block_n is not supported on MUSA
+                if not _is_musa:
+                    kwargs["max_block_n"] = max_block_n
 
             return deep_gemm.fp8_m_grouped_gemm_nt_masked(
                 lhs,
@@ -65,15 +81,7 @@ def grouped_gemm_nt_f8f8bf16_masked(
                 masked_m,
                 expected_m,
                 **fp4_kwargs,
-                **(
-                    dict(
-                        enable_overlap=True,
-                        max_block_n=max_block_n,
-                        signal=overlap_args.signal,
-                    )
-                    if overlap_args is not None
-                    else {}
-                ),
+                **kwargs,
             )
 
 
@@ -109,10 +117,11 @@ def grouped_gemm_nt_f8f8bf16_contig(
         fp4_kwargs["recipe_a"] = recipe_a
     if recipe_b is not None:
         fp4_kwargs["recipe_b"] = recipe_b
+    kwargs = {"alignment_m": DEEPGEMM_BLOCK_M} if _is_musa else {}
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            lhs, rhs, out, m_indices, **fp4_kwargs
+            lhs, rhs, out, m_indices, **fp4_kwargs, **kwargs
         )
 
 

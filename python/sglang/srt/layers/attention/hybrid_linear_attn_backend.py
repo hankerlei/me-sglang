@@ -957,6 +957,9 @@ class HybridLinearAttnBackend(AttentionBackend):
                 :request_number
             ]
         )
+        intermediate_state_indices = torch.arange(
+            request_number, dtype=torch.int32, device=state_indices_tensor.device
+        )
 
         mamba_caches = (
             self.linear_attn_backend.req_to_token_pool.get_speculative_mamba2_params_all_layers()

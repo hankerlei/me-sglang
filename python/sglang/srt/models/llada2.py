@@ -84,6 +84,7 @@ from sglang.srt.server_args import get_global_server_args
 from sglang.srt.utils import (
     add_prefix,
     is_cuda,
+    is_musa,
     is_non_idle_and_non_empty,
     is_npu,
     make_layers,
@@ -94,6 +95,7 @@ LoraConfig = None
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_musa = is_musa()
 
 
 class LLaDA2MoeMLP(nn.Module):
@@ -780,7 +782,7 @@ class LLaDA2MoeModelLM(nn.Module):
         self.pp_group = get_pp_group()
         self.config = config
         self.quant_config = quant_config
-        alt_stream = torch.cuda.Stream() if _is_cuda else None
+        alt_stream = torch.cuda.Stream() if _is_cuda or _is_musa else None
 
         self.model = LLaDA2MoeModel(
             config,

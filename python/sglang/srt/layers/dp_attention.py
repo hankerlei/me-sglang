@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.distributed import (
     GroupCoordinator,
     get_attn_context_model_parallel_rank,

@@ -20,10 +20,11 @@ from sglang.srt.utils.common import (
     crash_on_warnings,
     get_bool_env_var,
     is_cuda,
+    is_musa,
     is_npu,
 )
 
-if is_cuda():
+if is_cuda() or is_musa():
     from flashinfer.sampling import (
         min_p_sampling_from_probs,
         top_k_top_p_sampling_from_probs,
@@ -35,6 +36,8 @@ if is_cuda():
 
 if is_npu():
     import torch_npu
+
+_is_musa = is_musa()
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +113,12 @@ class Sampler(nn.Module):
 
         if sampling_info.is_all_greedy:
             # Use torch.argmax if all requests use greedy sampling
-            batch_next_token_ids = torch.argmax(logits, -1)
+            if _is_musa and logits.shape[0] < 1:
+                batch_next_token_ids = torch.empty(
+                    [0], dtype=torch.int64, device=logits.device
+                )
+            else:
+                batch_next_token_ids = torch.argmax(logits, -1)
             if return_logprob:
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1

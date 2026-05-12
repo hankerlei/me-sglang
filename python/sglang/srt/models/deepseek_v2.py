@@ -74,6 +74,7 @@ from sglang.srt.layers.dp_attention import (
     get_attention_tp_size,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.elementwise import fused_dual_input_rmsnorm
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -384,7 +385,6 @@ class MoEGate(nn.Module):
 
 
 class DeepseekV2MoE(nn.Module):
-
     def __init__(
         self,
         config: PretrainedConfig,
@@ -628,7 +628,9 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_fuseep()
             or get_moe_a2a_backend().is_flashinfer()
         )
-        self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self._fuse_shared_experts_inside_sbo = (
+            SboFlags.fuse_shared_experts_inside_sbo() and self._enable_a2a_moe
+        )
 
     def get_moe_weights(self):
         return [
@@ -829,11 +831,13 @@ class DeepseekV2MoE(nn.Module):
             hidden_states,
             topk_output,
         )
+
         if (
             not _is_cuda
             and not _is_musa
             and not _is_xpu
             and not _use_aiter
+            and not _is_musa
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             # fused in biased_grouped_topk so we can skip here
@@ -924,6 +928,9 @@ class DeepseekV2MoE(nn.Module):
         sbo_overlap_combine_flag = (
             sbo_enabled_flag and SboFlags.enable_combine_shared_two_stream_overlap()
         )
+        sbo_overlap_combine_shared_flag = (
+            sbo_enabled_flag and SboFlags.enable_combine_shared_one_stream_overlap()
+        )
 
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
@@ -1007,6 +1014,22 @@ class DeepseekV2MoE(nn.Module):
             )
             post_combine_hook_handle = (
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
+            )
+
+        elif sbo_overlap_combine_shared_flag:
+            shared_output = None
+
+            def _deepep_combine_hook(dispatcher: BaseDispatcher):
+                nonlocal shared_output
+                shared_output = self._forward_shared_experts(hidden_states)
+                for handle in deepep_combine_hook_handle:
+                    handle.remove()
+
+            assert isinstance(self.experts.dispatcher, MaybeTboDeepEPDispatcher)
+            deepep_combine_hook_handle = (
+                self.experts.dispatcher.register_deepep_combine_hook(
+                    _deepep_combine_hook
+                )
             )
 
         elif sbo_overlap_combine_flag:
@@ -1644,9 +1667,12 @@ class DeepseekV2AttentionMLA(
         return None, attn_forward_method, forward_batch, inner_state
 
     def forward_core(self, intermediate_state):
-        hidden_states, attn_forward_method, forward_batch, inner_state = (
-            intermediate_state
-        )
+        (
+            hidden_states,
+            attn_forward_method,
+            forward_batch,
+            inner_state,
+        ) = intermediate_state
         if inner_state is None:
             return hidden_states
 
@@ -1715,7 +1741,6 @@ class DeepseekV2AttentionMLA(
 
 
 class DeepseekV2DecoderLayer(nn.Module):
-
     def __init__(
         self,
         config: PretrainedConfig,
@@ -1951,12 +1976,13 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
 
     def op_comm_prepare_mlp(self, state):
-        state.hidden_states_mlp_input, state.residual_after_comm_pre_mlp = (
-            self.layer_communicator.prepare_mlp(
-                state.pop("hidden_states_after_attn"),
-                state.pop("residual_after_input_ln"),
-                state.forward_batch,
-            )
+        (
+            state.hidden_states_mlp_input,
+            state.residual_after_comm_pre_mlp,
+        ) = self.layer_communicator.prepare_mlp(
+            state.pop("hidden_states_after_attn"),
+            state.pop("residual_after_input_ln"),
+            state.forward_batch,
         )
 
     def op_mlp(self, state):
@@ -2324,6 +2350,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             lambda: {
                 layer_id: layer.mlp.get_moe_weights()
                 for layer_id, layer in enumerate(self.model.layers)
+                if isinstance(layer, DeepseekV2DecoderLayer)
                 if isinstance(layer.mlp, DeepseekV2MoE)
             }
         )

@@ -49,7 +49,6 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
-
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,

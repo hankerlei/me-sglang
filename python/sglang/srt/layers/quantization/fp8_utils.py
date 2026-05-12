@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
@@ -23,6 +24,7 @@ from sglang.srt.layers.quantization.fp8_kernel import (
     mxfp8_block_scaled_matmul_triton,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
+    sglang_per_token_group_quant_fp8,
     sglang_per_token_quant_fp8,
     static_quant_fp8,
     triton_scaled_mm,
@@ -59,6 +61,9 @@ _is_sm100_supported = is_sm100_supported()
 _is_sm120_supported = is_sm120_supported()
 _is_gfx95_supported = is_gfx95_supported()
 _is_musa = is_musa()
+
+if _is_musa:
+    from sgl_kernel import musa_fused_gemv, musa_mudnn_w8a8_scaled_mm
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
@@ -119,6 +124,12 @@ if _is_cuda:
         return mat_a.new_empty((M, N), dtype=out_dtype)
 
 
+_use_mtt = envs.SGLANG_USE_MTT.get() and _is_musa
+
+if _use_mtt:
+    from mtt_torch_ext.ops import gemm_fp8_nt_groupwise, quant_fp8_groupwise
+
+use_vllm_cutlass_w8a8_fp8_kernel = get_bool_env_var("USE_VLLM_CUTLASS_W8A8_FP8_KERNEL")
 use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
 
 # Input scaling factors are no longer optional in _scaled_mm starting
@@ -133,6 +144,9 @@ def use_rowwise_torch_scaled_mm():
         # The condition is determined once as the operations
         # are time consuming.
         return get_device_capability() >= (9, 4) and torch_release >= (2, 7)
+    elif _is_musa:
+        return get_device_capability() >= (3, 1)
+
     return False
 
 
@@ -451,7 +465,10 @@ def _dispatch_auto_backend() -> Callable:
     # 4. AITER (if AMD GPU with AITER enabled)
     # 5. Triton (fallback)
 
-    if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+    # XXX (MUSA): On MUSA devices DeepGEMM does not provide the FP8 GEMM NT kernel
+    if _is_musa:
+        return musa_w8a8_block_fp8_linear
+    elif deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
         return deepgemm_w8a8_block_fp8_linear_with_fallback
     elif is_blackwell_supported() and is_flashinfer_available():
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
@@ -1092,6 +1109,51 @@ def flashinfer_mxfp8_blockscaled_linear(
     if bias is not None:
         output += bias
     return output.to(dtype=output_dtype).view(*output_shape)
+
+def musa_w8a8_block_fp8_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    block_size: List[int],
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    assert input_scale is None
+    input_2d = input.view(-1, input.shape[-1])
+    output_shape = [*input.shape[:-1], weight.shape[0]]
+
+    if _use_mtt:
+        q_input, x_scale = quant_fp8_groupwise(input_2d)
+
+        output = gemm_fp8_nt_groupwise(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            out_dtype=input_2d.dtype,
+        )
+    else:
+        if input_2d.shape[0] < 4:
+            output = musa_fused_gemv(
+                input_2d,
+                weight,
+                None,
+                weight_scale,
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], column_major_scales=False
+            )
+            output = musa_mudnn_w8a8_scaled_mm(
+                q_input,
+                weight,
+                out_dtype=input_2d.dtype,
+                scale_a=x_scale,
+                scale_b=weight_scale,
+            )
+    if bias is not None:
+        output += bias
+    return output.to(dtype=input_2d.dtype).view(*output_shape)
 
 
 def dequant_mxfp4(

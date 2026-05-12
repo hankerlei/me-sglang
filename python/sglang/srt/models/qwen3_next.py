@@ -49,6 +49,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_musa,
     is_npu,
     make_layers,
     set_weight_attrs,
@@ -60,6 +61,7 @@ from sglang.jit_kernel.triton.gdn_fused_proj import fused_qkvzba_split_reshape_c
 from sglang.srt.layers.attention.fla.fused_norm_gate import FusedRMSNormGated
 
 _is_cuda = is_cuda()
+_is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_amx_available = cpu_has_amx_support()
@@ -358,6 +360,7 @@ class Qwen3GatedDeltaNet(nn.Module):
     def _forward_input_proj(self, hidden_states: torch.Tensor):
         if (
             _is_cpu
+            or _is_musa
             or _is_npu
             or not get_global_server_args().disable_piecewise_cuda_graph
         ):

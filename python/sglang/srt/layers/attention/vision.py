@@ -37,6 +37,7 @@ _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_musa = is_musa()
 
 if _is_cuda:
     from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
@@ -47,6 +48,9 @@ if _is_cuda:
 
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
+
+if _is_musa:
+    from flash_attn import flash_attn_varlen_func
 
 if _is_npu:
     import torch_npu
@@ -967,6 +971,12 @@ class VisionAttention(nn.Module):
                 backend = "triton_attn"
         elif _is_xpu:
             backend = "triton_attn"
+        elif _is_musa:
+            major, minor = get_device_capability()
+            if major == 3:
+                backend = "fa3"
+            else:
+                backend = "triton_attn"
         else:
             backend = "sdpa"
         if backend == "fa3" and is_blackwell_supported():

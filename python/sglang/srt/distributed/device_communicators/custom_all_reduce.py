@@ -74,7 +74,7 @@ class CustomAllreduce:
         world_size = dist.get_world_size(group=group)
 
         if isinstance(device, int):
-            device = torch.device(f"cuda:{device}")
+            device = torch.device(f"{'cuda' if not _is_musa else 'musa'}:{device}")
         elif isinstance(device, str):
             device = torch.device(device)
         # now `device` is a `torch.device` object

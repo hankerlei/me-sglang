@@ -94,6 +94,7 @@ if _is_hip:
             # Fallback: vllm not available, will use native PyTorch implementation
             _has_vllm = False
 
+
 logger = logging.getLogger(__name__)
 
 

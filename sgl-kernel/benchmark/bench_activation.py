@@ -51,7 +51,7 @@ def calculate_diff(
     kernel: str, dtype: torch.dtype, batch_size: int, seq_len: int, dim: int
 ) -> bool:
     """Compare vLLM with SGLang for one shape."""
-    device = torch.device("cuda")
+    device = get_device()
 
     if not VLLM_AVAILABLE:
         print(
@@ -128,7 +128,7 @@ else:
     )
 )
 def benchmark(kernel, dtype, batch_size, seq_len, dim, provider):
-    device = torch.device("cuda")
+    device = get_device()
     in_mult = 1 if kernel == "gelu_quick" else 2
     x = torch.randn(batch_size, seq_len, in_mult * dim, dtype=dtype, device=device)
     y0 = torch.zeros(batch_size, seq_len, dim, dtype=dtype, device=device)

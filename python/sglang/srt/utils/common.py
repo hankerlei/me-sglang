@@ -159,6 +159,33 @@ def is_npu() -> bool:
 
 
 @lru_cache(maxsize=1)
+def is_musa() -> bool:
+    if getattr(is_musa, "_patched", False):
+        return hasattr(torch, "musa") and torch.musa.is_available()
+
+    try:
+        import torch_musa  # noqa: F401
+    except ImportError:
+        setattr(is_musa, "_patched", False)
+        return False
+
+    torch.cuda.device_count = torch.musa.device_count
+    torch.cuda.get_device_capability = torch.musa.get_device_capability
+    torch.cuda.get_device_name = torch.musa.get_device_name
+    torch.cuda.is_current_stream_capturing = torch.musa.is_current_stream_capturing
+    torch.cuda.synchronize = torch.musa.synchronize
+    torch.cuda.current_device = torch.musa.current_device
+    torch.cuda.CUDAGraph = torch.musa.MUSAGraph
+    torch.cuda.graph = torch.musa.graph
+    torch.cuda.set_device = torch.musa.set_device
+    torch.cuda.get_device_properties = torch.musa.get_device_properties
+    torch.cuda.manual_seed_all = torch.musa.manual_seed_all
+
+    setattr(is_musa, "_patched", True)
+    return hasattr(torch, "musa") and torch.musa.is_available()
+
+
+@lru_cache(maxsize=1)
 def is_host_cpu_x86() -> bool:
     machine = platform.machine().lower()
     return (
@@ -633,6 +660,8 @@ def get_available_gpu_memory(
 
 
 def is_pin_memory_available(device=None) -> bool:
+    if is_musa():
+        return True
     if not torch.cuda.is_available():
         return False
     if device is not None and str(device) == "cpu":
@@ -727,7 +756,7 @@ def set_random_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() or is_musa():
         torch.cuda.manual_seed_all(seed)
     if torch.xpu.is_available():
         torch.xpu.manual_seed_all(seed)
@@ -1694,6 +1723,15 @@ def get_npu_memory_capacity():
         raise ImportError("torch_npu is required when run on npu device.")
 
 
+def get_musa_memory_capacity():
+    try:
+        import torch_musa  # noqa: F401
+
+        return torch.musa.mem_get_info()[1] // 1024 // 1024  # unit: MB
+    except ImportError as e:
+        raise ImportError("torch_musa is required when run on musa device.")
+
+
 def get_cpu_memory_capacity():
     # Per-rank memory capacity cannot be determined for customized core settings
     if os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", ""):
@@ -1909,6 +1947,13 @@ def get_device_name(device_id: int = 0) -> str:
         return torch.npu.get_device_name(device_id)
 
 
+def get_communication_backend():
+    if not is_musa():
+        return dist.Backend.NCCL
+    else:
+        return dist.Backend.MCCL
+
+
 @lru_cache(maxsize=1)
 def is_habana_available() -> bool:
     return find_spec("habana_frameworks") is not None
@@ -1924,6 +1969,11 @@ def get_device(device_id: Optional[int] = None) -> str:
                 "CPU device enabled, using torch native backend, low performance expected."
             )
         return "cpu"
+
+    if hasattr(torch, "musa") and torch.musa.is_available():
+        if device_id is None:
+            return "musa"
+        return "musa:{}".format(device_id)
 
     if hasattr(torch, "cuda") and torch.cuda.is_available():
         if device_id is None:

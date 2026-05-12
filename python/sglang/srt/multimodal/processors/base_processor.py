@@ -22,6 +22,7 @@ from sglang.srt.server_args import get_global_server_args
 from sglang.srt.utils import (
     envs,
     is_cpu,
+    is_musa,
     is_npu,
     is_xpu,
     load_audio,
@@ -39,6 +40,7 @@ from sglang.srt.utils.cuda_ipc_transport_utils import (
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_is_musa = is_musa()
 
 SGL_USE_CUDA_IPC = envs.SGLANG_USE_CUDA_IPC_TRANSPORT.get()
 _IPC_POOL_HANDLE_CACHE = envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.get()
@@ -436,7 +438,10 @@ class BaseMultimodalProcessor(ABC):
             elif _is_xpu:
                 kwargs["device"] = "xpu"
             elif not _is_npu:
-                kwargs["device"] = "cuda"
+                if not _is_musa:
+                    kwargs["device"] = "cuda"
+                else:
+                    kwargs["device"] = "musa"
             elif processor.__class__.__name__ not in {
                 "Glm4vProcessor",
             }:

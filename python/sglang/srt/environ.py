@@ -350,6 +350,12 @@ class Envs:
     # MTHREADS & MUSA
     SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
 
+    # MTHREADS & MUSA
+    SGLANG_USE_MUSA_FUSED_KERNEL = EnvBool(True)
+    SGLANG_USE_MTT = EnvBool(False)
+    SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
+    SGLANG_ENABLE_ATTN_TP_PYNCCL = EnvBool(False)
+
     # Quantization
     SGLANG_INT4_WEIGHT = EnvBool(False)
     SGLANG_CPU_QUANTIZATION = EnvBool(False)
@@ -406,6 +412,7 @@ class Envs:
 
     # DeepSeek MHA Optimization
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
+    SGLANG_DEEP_GEMM_BLOCK_M = EnvInt(128)
 
     # DeepEP
     SGLANG_DEEPEP_BF16_DISPATCH = EnvBool(False)
@@ -422,6 +429,8 @@ class Envs:
     SGLANG_NSA_ENABLE_MTP_PRECOMPUTE_METADATA = EnvBool(True)
     SGLANG_USE_FUSED_METADATA_COPY = EnvBool(True)
     SGLANG_NSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
+    SGLANG_DEEPEP_LL_USE_NVLINK = EnvBool(False)
+    SGLANG_DEEPEP_LL_DISABLE_RECV_HOOK= EnvBool(False)
 
     # sgl-kernel
     SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK = EnvBool(False)

@@ -28,6 +28,9 @@ from sglang.srt.layers.attention.fla.utils import (
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
+from sglang.srt.utils import is_musa
+
+_is_musa = is_musa()
 
 def cdiv(a: int, b: int) -> int:
     """Ceiling division."""
@@ -664,6 +667,10 @@ def recompute_w_u_fwd(
     w = torch.empty_like(k)
     u = torch.empty_like(v)
     kg = torch.empty_like(k) if gk is not None else None
+    kwargs = {}
+    if _is_musa:
+        kwargs["num_warps"] = 16
+        kwargs["num_stages"] = 1
     recompute_w_u_fwd_kernel[(NT, B * H)](
         q=q,
         k=k,
@@ -686,6 +693,7 @@ def recompute_w_u_fwd(
         STORE_KG=kg is not None,
         IS_VARLEN=cu_seqlens is not None,
         DOT_PRECISION="tf32",
+        **kwargs,
     )
     return w, u, None, kg
 
@@ -1097,7 +1105,6 @@ def chunk_kda_fwd(
         fuse_diagonal=_small_grid,
         fuse_recompute=_small_grid,
     )
-
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=kg,
         w=w,
@@ -1123,7 +1130,6 @@ def chunk_kda_fwd(
         chunk_indices=chunk_indices,
     )
     del Aqk, v_new, h
-
     return o
 
 

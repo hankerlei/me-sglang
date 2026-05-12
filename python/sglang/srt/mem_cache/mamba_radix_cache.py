@@ -511,6 +511,13 @@ class MambaRadixCache(KVCacheEventMixin, BasePrefixCache):
 
     def cache_finished_req(self, req: Req, is_insert: bool = True) -> None:
         """Cache request when it finishes."""
+        # for abort with prefix cache hit and before alloc is called
+        if req.req_pool_idx is None:
+            if req.mamba_pool_idx is not None:
+                self.req_to_token_pool.mamba_pool.free(req.mamba_pool_idx.unsqueeze(-1))
+                req.mamba_pool_idx = None
+            return
+
         kv_committed_len = req.pop_committed_kv_cache()
         if self.disable:
             kv_indices = self.req_to_token_pool.req_to_token[

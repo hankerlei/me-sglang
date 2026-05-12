@@ -48,6 +48,7 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
+_is_musa = is_musa()
 _flashinfer_layernorm_available = False
 
 if _is_cuda or _is_xpu or _is_musa:

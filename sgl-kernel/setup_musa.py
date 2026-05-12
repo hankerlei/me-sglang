@@ -57,6 +57,12 @@ _MUTLASS_REPO = _RepoInfo(
     git_shallow=False,
 )
 
+_HADAMARD_REPO = _RepoInfo(
+    name="fast-hadamard-transform",
+    git_repository="https://github.com/sgl-project/fast-hadamard-transform.git",
+    git_tag="48f3c13764dc2ec662ade842a4696a90a137f1bc",
+    git_shallow=False,
+)
 
 def _get_version():
     with open(root / "pyproject.toml") as f:
@@ -72,6 +78,7 @@ include_dirs = [
     root / "csrc",
     root / _FLASHINFER_REPO.source_dir / "include",
     root / _FLASHINFER_REPO.source_dir / "csrc",
+    root / _HADAMARD_REPO.source_dir / "csrc",
     root / _MUTLASS_REPO.source_dir / "include",
 ]
 
@@ -82,6 +89,7 @@ sources = [
     "csrc/elementwise/activation.cu",
     "csrc/elementwise/concat_mla.cu",
     "csrc/elementwise/pos_enc.cu",
+    # "csrc/elementwise/topk.cu",
     "csrc/elementwise/fused_add_rms_norm_kernel.mu",
     "csrc/grammar/apply_token_bitmask_inplace_cuda.cu",
     "csrc/moe/moe_align_kernel.cu",

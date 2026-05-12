@@ -1,4 +1,4 @@
-/* Copyright @2020-2026 Moore Threads Technology Co., Ltd("Moore Threads"). All
+/* Copyright @2020-2025 Moore Threads Technology Co., Ltd("Moore Threads"). All
  * rights reserved.
  *
  * This software ("this software and its documentations" or "the software") is
@@ -46,6 +46,7 @@
  #define DEVICE_INLINE __device__ __forceinline__
  template <typename T, int width>
  __device__ __forceinline__ T mudnn_shfl_down_sync(T val, unsigned int delta) {
+ // #if (defined(__MUSA_ARCH__) && (__MUSA_ARCH__ > 220))  // MUSIFY_EXCL_LINE
    return __shfl_down_sync(0xffffffff, val, delta, width);
  }
 
@@ -111,7 +112,9 @@
        }
 
      SELF_VEC_DEF(float16_t, Half2, Half4)
+     // #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 220 || !defined(__MUSA_ARCH__))
      SELF_VEC_DEF(bfloat16_t, Bhalf2, Bhalf4)
+     // #endif
 
      #define GEN_VECTYPE(_CTYPE, _VECTYPE, _BYTES, _VLEN) \
        struct ATTR_ALIGNED(_BYTES) _VECTYPE {             \
@@ -328,6 +331,7 @@
    float x = 0.5 * a;
    float y = __frsqrt_rn(a);
    y = y * (1.5 - x * y * y);
+   y = y * (1.5 - x * y * y);
    return y;
  }
 
@@ -414,8 +418,8 @@
         ComputeVec x_vec;
         SrcVec curr, res_vec, fused_vec;
         #if ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 220))
-            curr = *(SrcVec *)(p_src+j);
-            res_vec = *(SrcVec *)(p_res+j);
+            curr = *(SrcVec *)(p_src + j);
+            res_vec = *(SrcVec *)(p_res + j);
         #elif ((defined __MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
             curr = SrcVec::load_byp_slc(p_src, j);
             res_vec = SrcVec::load_byp_slc(p_res, j);
@@ -435,6 +439,7 @@
     all_reduce_op.apply(&var, tx, ty);
     if (m_valid) {
       ComputeType inv_var = fast_rsqrtf(var / N + eps);
+      // ComputeType inv_var = rsqrtf(var / N + eps);
       SrcDtype* __restrict p_dst = input + m_idx * N;
       bool with_weight = (weight != NULL);
       if (with_weight) {
@@ -474,18 +479,17 @@
                  m, n, static_cast<float>(epsilon));                           \
  }
 
- #define DISPATCH_KERNEL(_KERN, _BLKX, _BLKY)                                 \
-   if constexpr (std::is_same_v<SrcDtype,float16_t>) {                        \
-      CALL_KERN(float16_t, _KERN, _BLKX, _BLKY, 8);                           \
-   } else if constexpr (std::is_same_v<SrcDtype, bfloat16_t>) {               \
-     CALL_KERN(bfloat16_t, _KERN, _BLKX, _BLKY, 8);                           \
-   } else if constexpr (std::is_same_v<SrcDtype, float>) {                    \
-     CALL_KERN(float, _KERN, _BLKX, _BLKY, 4);                                \
-   }
+ #define DISPATCH_KERNEL(_KERN, _BLKX, _BLKY)                                  \
+    if constexpr (std::is_same_v<SrcDtype,float16_t>) {                        \
+       CALL_KERN(float16_t, _KERN, _BLKX, _BLKY, 8);                           \
+    } else if constexpr (std::is_same_v<SrcDtype, bfloat16_t>) {               \
+      CALL_KERN(bfloat16_t, _KERN, _BLKX, _BLKY, 8);                                                                                          \
+    }
 
  template <typename SrcDtype>
  void rms_fused_add_rms_norm(SrcDtype* input, SrcDtype* residual, SrcDtype* weight, int m, int n, double epsilon) {
    auto stream = c10::musa::getCurrentMUSAStream().stream();
+   const int vlen = 2;
    DISPATCH_KERNEL(Global, 1024, 1);
  }
 

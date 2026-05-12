@@ -433,6 +433,9 @@ async def handle_completion_request(request_data: dict):
     return await _forward_to_backend(request_data, "v1/completions")
 
 
+DP_ROUND_ROBIN = 0
+
+
 def _generate_bootstrap_room():
     return random.randint(0, 2**63 - 1)
 

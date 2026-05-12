@@ -772,7 +772,7 @@ class SchedulerDisaggregationPrefillMixin:
             .numpy()
         )
         state_indices = None
-        if last_chunk:
+        if last_chunk and self.pp_group.is_last_rank:
             self.disagg_metadata_buffers.set_buf(req)
 
             # Prepare extra pool indices for hybrid models

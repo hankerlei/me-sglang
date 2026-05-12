@@ -106,6 +106,9 @@ class MultiPlatformOp(nn.Module):
     def forward_cpu(self, *args, **kwargs):
         return self.forward_native(*args, **kwargs)
 
+    def forward_musa(self, *args, **kwargs):
+        return self.forward_cuda(*args, **kwargs)
+
     def dispatch_forward(self):
         # OOT platform dispatch: check registry then method lookup
         if current_platform.is_out_of_tree():

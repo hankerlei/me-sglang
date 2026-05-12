@@ -60,6 +60,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_musa,
     is_npu,
     next_power_of_2,
 )
@@ -74,6 +75,7 @@ logger = logging.getLogger(__name__)
 
 GB = 1024 * 1024 * 1024
 _is_cuda = is_cuda()
+_is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _cpu_has_amx_support = cpu_has_amx_support()
@@ -296,7 +298,7 @@ class MambaPool:
                         temporal_state_shape[2],
                     ),
                     dtype=ssm_dtype,
-                    device="cuda",
+                    device="cuda" if not _is_musa else "musa",
                 )
                 # Cache intermediate conv windows (last K-1 inputs) per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, dim, K-1]
@@ -310,7 +312,7 @@ class MambaPool:
                             conv_shape[1],
                         ),
                         dtype=conv_dtype,
-                        device="cuda",
+                        device="cuda" if not _is_musa else "musa",
                     )
                     for conv_shape in conv_state_shape
                 ]
@@ -671,6 +673,24 @@ class HybridReqToTokenPool(ReqToTokenPool):
                     )
             self.mamba_pool.free(mamba_ping_pong_track_buffer_to_free)
 
+            if self.enable_mamba_extra_buffer:
+                mamba_ping_pong_track_buffer_to_free = (
+                    self.req_index_to_mamba_ping_pong_track_buffer_mapping[
+                        free_index
+                    ].squeeze(0)
+                )
+                if mamba_ping_pong_track_buffer_to_keep is not None:
+                    assert mamba_ping_pong_track_buffer_to_keep in [
+                        0,
+                        1,
+                    ], f"mamba_ping_pong_track_buffer_to_keep must be 0 or 1, {mamba_ping_pong_track_buffer_to_keep=}"
+                    idx_to_free = list(range(self.mamba_ping_pong_track_buffer_size))
+                    idx_to_free.remove(mamba_ping_pong_track_buffer_to_keep)
+                    mamba_ping_pong_track_buffer_to_free = (
+                        mamba_ping_pong_track_buffer_to_free[idx_to_free]
+                    )
+                self.mamba_pool.free(mamba_ping_pong_track_buffer_to_free)
+
     def clear(self):
         logger.info("Reset HybridReqToTokenPool")
         super().clear()
@@ -777,7 +797,6 @@ class KVCache(abc.ABC):
 
 
 class MHATokenToKVPool(KVCache):
-
     def __init__(
         self,
         size: int,
@@ -819,7 +838,7 @@ class MHATokenToKVPool(KVCache):
 
         self.device_module = torch.get_device_module(self.device)
 
-        _use_alt_stream = _is_cuda or current_platform.is_cuda_alike()
+        _use_alt_stream = _is_cuda or _is_musa or current_platform.is_cuda_alike()
         self.alt_stream = (
             self.device_module.Stream()
             if _use_alt_stream and enable_alt_stream

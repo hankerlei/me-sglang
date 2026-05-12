@@ -76,6 +76,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     get_bool_env_var,
     is_hip,
+    is_musa,
     log_info_on_rank0,
     require_attn_tp_gather,
     require_gathered_buffer,
@@ -93,6 +94,7 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 _is_hip = is_hip()
+_is_musa = is_musa()
 
 if not _is_hip:
     from sglang.srt.model_executor.breakable_cuda_graph.breakable_cuda_graph import (
@@ -950,7 +952,9 @@ class CudaGraphRunner:
         else:
             captured_fn = run_once_fn
 
-        with graph_ctx(cuda_graph=graph, pool=pool, stream=stream):
+        # XXX (MUSA): cuda_graph argument keyword is not supported
+        # with graph_ctx(cuda_graph=graph, pool=pool, stream=stream):
+        with graph_ctx(graph, pool=pool, stream=stream):
             out = captured_fn()
         return out
 
