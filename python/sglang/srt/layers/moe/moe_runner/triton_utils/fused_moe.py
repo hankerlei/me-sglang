@@ -545,7 +545,7 @@ def _fused_moe_kernel_sequence(
             #   fusion=False: explicit clamp_ on intermediate_cache1 (path checker)
             assert swiglu_limit == 10
             assert intermediate_cache1.shape == (total_tokens, N)
-            assert _is_cuda or _is_hip, "DeepSeek V4 only supports CUDA/HIP downstream"
+            assert _is_cuda or _is_musa or _is_hip, "DeepSeek V4 only supports CUDA/HIP downstream"
 
             swiglu_limit_for_triton: Optional[float] = None
             swiglu_limit_for_silu_and_mul_clamp: Optional[float] = None
@@ -555,7 +555,7 @@ def _fused_moe_kernel_sequence(
                     swiglu_limit_for_triton = swiglu_limit
                 else:
                     assert (
-                        _is_cuda
+                        _is_cuda or _is_musa
                     ), "fused silu_and_mul_clamp kernel is CUDA-only; HIP must disable SWIGLU_CLAMP_FUSION"
                     swiglu_limit_for_silu_and_mul_clamp = swiglu_limit
             else:
@@ -575,7 +575,12 @@ def _fused_moe_kernel_sequence(
                         swiglu_limit_for_silu_and_mul_clamp,
                     )
                 else:
-                    silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
+                    if _is_musa:
+                        intermediate_cache2 = torch.nn.SwishGLU()(
+                            intermediate_cache1.view(-1, N)
+                        )
+                    else:
+                        silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
             else:
                 act_and_mul_triton(
                     intermediate_cache1.view(-1, N),
@@ -725,19 +730,26 @@ def _fused_moe_kernel_sequence(
                 out=out_hidden_states,
             ).squeeze(dim=1)
         else:
-            # According to micro benchmark results, torch.compile can get better performance for small token.
-            if num_tokens <= 32:
-                moe_sum_reduce_torch_compile(
-                    intermediate_cache3.view(*intermediate_cache3.shape),
-                    out_hidden_states,
-                    routed_scaling_factor,
-                )
-            else:
+            if _is_musa:
                 moe_sum_reduce(
                     intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states,
                     routed_scaling_factor,
                 )
+            else:
+                # According to micro benchmark results, torch.compile can get better performance for small token.
+                if num_tokens <= 32:
+                    moe_sum_reduce_torch_compile(
+                        intermediate_cache3.view(*intermediate_cache3.shape),
+                        out_hidden_states,
+                        routed_scaling_factor,
+                    )
+                else:
+                    moe_sum_reduce(
+                        intermediate_cache3.view(*intermediate_cache3.shape),
+                        out_hidden_states,
+                        routed_scaling_factor,
+                    )
     elif _is_hip:
         if _use_aiter:
             moe_sum(

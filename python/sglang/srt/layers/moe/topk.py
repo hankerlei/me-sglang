@@ -987,7 +987,7 @@ def kimi_k2_biased_topk_impl(
     return topk_weights, topk_ids
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=(_is_npu or _is_musa))
 def biased_topk_impl(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,

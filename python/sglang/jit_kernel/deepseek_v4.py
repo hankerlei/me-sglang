@@ -261,6 +261,16 @@ def _jit_silu_and_mul_clamp_module(dtype: torch.dtype) -> Module:
         extra_cuda_cflags=["-use_fast_math"],
     )
 
+@cache_once
+def _jit_silu_and_mul_clamp_tmp_module(dtype: torch.dtype) -> Module:
+    args = make_cpp_args(dtype, is_arch_support_pdl())
+    return load_jit(
+        make_name("silu_and_mul_clamp_tmp"),
+        *args,
+        cuda_files=["deepseek_v4/silu_and_mul_masked_post_quant_tmp.cuh"],
+        cuda_wrappers=[("run", f"SiluAndMulClampKernel<{args}>::run")],
+    )
+
 
 @cache_once
 def _jit_mega_moe_pre_dispatch_module(quant_group_size: int) -> Module:
@@ -733,7 +743,8 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
-    module = _jit_silu_and_mul_clamp_module(input.dtype)
+    #module = _jit_silu_and_mul_clamp_module(input.dtype)
+    module = _jit_silu_and_mul_clamp_tmp_module(input.dtype)
     module.run(input, output, float(swiglu_limit))
 
 
