@@ -22,9 +22,10 @@ from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_linear_ramp_mask,
 )
 from sglang.srt.layers.utils import MultiPlatformOp
-from sglang.srt.utils import cpu_has_amx_support, get_device, is_cuda, is_hip, is_npu
+from sglang.srt.utils import cpu_has_amx_support, get_device, is_cuda, is_hip, is_npu, is_musa
 
 _is_cuda = is_cuda()
+_is_musa = is_musa()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -375,6 +376,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         )
         if _is_hip:
             self._forward_method = self.forward_native
+        if _is_musa:
+            self._forward_method = self.forward_musa
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
         pos_freqs = self.base ** (
@@ -531,6 +534,24 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             )
         else:
             return self.forward_native(positions, query, key, offsets)
+
+    def forward_musa(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self.cos_sin_cache = self.cos_sin_cache.to(query.device, dtype=query.dtype)
+        torch.ops.sgl_kernel.rotary_embedding(
+            positions,
+            query,
+            key,
+            self.head_size,
+            self.cos_sin_cache,
+            self.is_neox_style,
+        )
+        return query, key
 
 
 class Llama3RotaryEmbedding(RotaryEmbedding):

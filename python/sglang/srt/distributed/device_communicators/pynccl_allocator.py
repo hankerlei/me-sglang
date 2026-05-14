@@ -8,9 +8,6 @@ from contextlib import nullcontext
 import torch
 from torch.cuda.memory import (
     CUDAPluggableAllocator,
-    _cuda_beginAllocateCurrentThreadToPool,
-    _cuda_endAllocateToPool,
-    _cuda_releasePool,
 )
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator

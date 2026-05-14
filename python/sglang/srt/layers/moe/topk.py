@@ -1302,16 +1302,6 @@ def biased_grouped_topk_gpu(
             renormalize,
             apply_routed_scaling_factor_on_output,
         )
-
-        # TODO merge into kernel
-        if (expert_location_dispatch_info is not None) or (
-            num_token_non_padded is not None
-        ):
-            topk_ids = _biased_grouped_topk_postprocess(
-                topk_ids, expert_location_dispatch_info, num_token_non_padded
-            )
-        # TODO(qndel)
-        1/0
         return topk_weights, topk_ids
     elif _use_aiter:
         assert not apply_routed_scaling_factor_on_output, "Not implemented"
