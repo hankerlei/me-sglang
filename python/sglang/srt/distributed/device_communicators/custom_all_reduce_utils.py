@@ -337,11 +337,11 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             finally:
                 amdsmi_shut_down()
         elif _is_musa:
-            pymtml.mtmlLibraryInit()
+            pynvml.mtmlLibraryInit()
             try:
                 return fn(*args, **kwargs)
             finally:
-                pymtml.mtmlLibraryShutDown()
+                pynvml.mtmlLibraryShutDown()
         else:
             pynvml.nvmlInit()
             try:
@@ -375,25 +375,25 @@ def is_full_nvlink(physical_device_ids: List[int], world_size: int) -> bool:
         """
         query if the set of gpus are fully connected by mtlink (1 hop)
         """
-        handles = [pymtml.mtmlLibraryInitDeviceByIndex(i) for i in physical_device_ids]
+        handles = [pynvml.mtmlLibraryInitDeviceByIndex(i) for i in physical_device_ids]
 
         def is_linked(a, b):
             try:
-                peer_uuid = pymtml.mtmlDeviceGetUUID(b)
-                link_spec = pymtml.mtmlDeviceGetMtLinkSpec(a)
+                peer_uuid = pynvml.mtmlDeviceGetUUID(b)
+                link_spec = pynvml.mtmlDeviceGetMtLinkSpec(a)
                 for link_idx in range(link_spec.linkNum):
                     if (
-                        pymtml.mtmlDeviceGetMtLinkState(a, link_idx)
-                        != pymtml.MTML_MTLINK_STATE_UP
+                        pynvml.mtmlDeviceGetMtLinkState(a, link_idx)
+                        != pynvml.MTML_MTLINK_STATE_UP
                     ):
                         continue
-                    remote_handle = pymtml.mtmlDeviceGetMtLinkRemoteDevice(a, link_idx)
+                    remote_handle = pynvml.mtmlDeviceGetMtLinkRemoteDevice(a, link_idx)
                     if (
                         remote_handle
-                        and pymtml.mtmlDeviceGetUUID(remote_handle) == peer_uuid
+                        and pynvml.mtmlDeviceGetUUID(remote_handle) == peer_uuid
                     ):
                         return True
-            except pymtml.MTMLError:
+            except pynvml.MTMLError:
                 logger.exception(
                     "MTLink detection failed. This is normal if your"
                     " machine has no MTLink equipped."
