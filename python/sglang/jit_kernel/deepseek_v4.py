@@ -729,6 +729,20 @@ def fused_store_cache(
     page_size: int,
     type: Literal["flashmla", "indexer"],
 ) -> None:
+    if input.device.type == "musa":
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+            fused_store_cache_musa,
+        )
+
+        fused_store_cache_musa(
+            input,
+            cache,
+            indices,
+            page_size=page_size,
+            type=type,
+        )
+        return
+
     module = _jit_fused_store_module(
         name=type,
         input_dtype=input.dtype,
