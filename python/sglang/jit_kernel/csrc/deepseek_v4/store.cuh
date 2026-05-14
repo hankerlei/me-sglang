@@ -12,7 +12,6 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include <bit>
 #include <cstdint>
 #include <musa_fp8.h>
 
@@ -30,7 +29,7 @@ struct FusedStoreCacheParam {
 };
 
 template <typename Float, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
-__global__ void fused_store_flashmla_cache(const __grid_constant__ FusedStoreCacheParam param) {
+__global__ void fused_store_flashmla_cache(const FusedStoreCacheParam param) {
   using namespace device;
 
   /// NOTE: 584 = 576 + 8
@@ -76,7 +75,7 @@ __global__ void fused_store_flashmla_cache(const __grid_constant__ FusedStoreCac
 }
 
 template <typename Float, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
-__global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCacheParam param) {
+__global__ void fused_store_indexer_cache(const FusedStoreCacheParam param) {
   using namespace device;
 
   /// NOTE: 132 = 128 + 4
@@ -122,12 +121,12 @@ __global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCach
 
 template <typename Float, typename IndicesT, uint32_t kPageSize, bool kUsePDL>
 struct FusedStoreCacheFlashMLAKernel {
-  static constexpr int32_t kLogSize = std::countr_zero(kPageSize);
+  static constexpr int32_t kLogSize = __builtin_ctz(kPageSize);
   static constexpr int64_t kPageBytes = host::div_ceil(584 * kPageSize, 576) * 576;
   static constexpr auto kernel = fused_store_flashmla_cache<Float, IndicesT, kLogSize, kUsePDL>;
 
-  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
-  static_assert(1 << kLogSize == kPageSize);
+  static_assert(kPageSize > 0 && (kPageSize & (kPageSize - 1)) == 0, "kPageSize must be a power of 2");
+  static_assert((1u << kLogSize) == kPageSize);
 
   static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView cache, tvm::ffi::TensorView indices) {
     using namespace host;
@@ -135,18 +134,18 @@ struct FusedStoreCacheFlashMLAKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({N, 512})  // input
+    TensorMatcher({host::details::SizeRef(N), host::details::SizeRef(512)})  // input
         .with_dtype<Float>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(input);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    TensorMatcher({host::details::SizeRef(-1), host::details::SizeRef(-1)})  // cache
+        .with_strides({host::details::SizeRef(kPageBytes), host::details::SizeRef(1)})
         .with_dtype<uint8_t>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(cache);
-    TensorMatcher({N})  // indices
+    TensorMatcher({host::details::SizeRef(N)})  // indices
         .with_dtype<IndicesT>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(indices);
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto params = FusedStoreCacheParam{
@@ -163,12 +162,12 @@ struct FusedStoreCacheFlashMLAKernel {
 
 template <typename Float, typename IndicesT, uint32_t kPageSize, bool kUsePDL>
 struct FusedStoreCacheIndexerKernel {
-  static constexpr int32_t kLogSize = std::countr_zero(kPageSize);
+  static constexpr int32_t kLogSize = __builtin_ctz(kPageSize);
   static constexpr int64_t kPageBytes = 132 * kPageSize;
   static constexpr auto kernel = fused_store_indexer_cache<Float, IndicesT, kLogSize, kUsePDL>;
 
-  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
-  static_assert(1 << kLogSize == kPageSize);
+  static_assert(kPageSize > 0 && (kPageSize & (kPageSize - 1)) == 0, "kPageSize must be a power of 2");
+  static_assert((1u << kLogSize) == kPageSize);
 
   static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView cache, tvm::ffi::TensorView indices) {
     using namespace host;
@@ -176,18 +175,18 @@ struct FusedStoreCacheIndexerKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({N, 128})  // input
+    TensorMatcher({host::details::SizeRef(N), host::details::SizeRef(128)})  // input
         .with_dtype<Float>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(input);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    TensorMatcher({host::details::SizeRef(-1), host::details::SizeRef(-1)})  // cache
+        .with_strides({host::details::SizeRef(kPageBytes), host::details::SizeRef(1)})
         .with_dtype<uint8_t>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(cache);
-    TensorMatcher({N})  // indices
+    TensorMatcher({host::details::SizeRef(N)})  // indices
         .with_dtype<IndicesT>()
-        .with_device(device_)
+        .with_device(host::details::DeviceRef(device_))
         .verify(indices);
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto params = FusedStoreCacheParam{
@@ -203,3 +202,4 @@ struct FusedStoreCacheIndexerKernel {
 };
 
 }  // namespace
+
