@@ -13,7 +13,7 @@ import triton
 import triton.testing
 from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul
 
-from sglang.utils import is_in_ci
+from sglang.srt.utils import get_device
 
 # Optional vLLM import
 try:
@@ -24,7 +24,11 @@ except ImportError:
     vllm_ops = None
     VLLM_AVAILABLE = False
 
-IS_CI = is_in_ci()
+# CI environment detection
+IS_CI = (
+    os.getenv("CI", "false").lower() == "true"
+    or os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
+)
 
 # gelu_quick is only available on HIP/ROCm platforms
 try:

@@ -336,11 +336,6 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
   m.impl("musa_mudnn_w8a8_scaled_mm", torch::kMUSA, &mudnn_w8a8_scaled_mm);
 
   m.def(
-      "musa_mudnn_w8a8_scaled_mm(Tensor! c, Tensor! a, Tensor! b, "
-      "Tensor! a_scales,Tensor! b_scales, Tensor? bias=None) -> ()");
-  m.impl("musa_mudnn_w8a8_scaled_mm", torch::kMUSA, &mudnn_w8a8_scaled_mm);
-
-  m.def(
       "fused_moe_gemv(Tensor! A, Tensor! B, Tensor! C, Tensor? A_scale, Tensor? B_scale,"
       "Tensor! topk_weights, Tensor! topk_ids, bool mul_routed_weight, int topk, bool use_int4_w4a16,"
       "bool use_swigelu) -> ()");
@@ -362,12 +357,6 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
       "maybe_top_k_arr, "
       "float top_k_val, Tensor? maybe_top_p_arr, float top_p_val, bool deterministic, Generator? gen) -> ()");
   m.impl("musa_top_k_top_p_sampling_from_probs", torch::kMUSA, &musa_top_k_top_p_sampling_from_probs);
-
-  /*
-   * From csrc/memory
-   */
-  m.def("weak_ref_tensor(Tensor tensor) -> Tensor");
-  m.impl("weak_ref_tensor", torch::kMUSA, &weak_ref_tensor);
 
   /*
    * From fast-hadamard-transform

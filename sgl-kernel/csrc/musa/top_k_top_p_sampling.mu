@@ -1,27 +1,10 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 #include <ATen/Utils.h>
 #include <ATen/core/Generator.h>
-#include "torch_musa/csrc/aten/musa/MUSAGeneratorImpl.h"
+#include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <torch/all.h>
 
-#include "torch_musa/csrc/aten/musa/UnpackRaw.muh"
-#include <flashinfer/sampling.muh>
+#include <ATen/cuda/detail/UnpackRaw.cuh>
+#include <flashinfer/sampling.cuh>
 #include <mutex>
 
 #include "musa.h"
@@ -354,15 +337,15 @@ void musa_top_k_top_p_sampling_from_probs(
   bool has_top_k_arr = maybe_top_k_arr.has_value();
   bool has_top_p_arr = maybe_top_p_arr.has_value();
   uint64_t philox_seed, philox_offset;
-  auto gen = at::get_generator_or_default<at::MUSAGeneratorImpl>(gen_, at::musa::detail::getDefaultMUSAGenerator());
+  auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(gen_, at::cuda::detail::getDefaultCUDAGenerator());
   std::lock_guard<std::mutex> lock(gen->mutex_);
-  at::PhiloxMusaState rng_engine_inputs = gen->philox_musa_state(32 * batch_size);
+  at::PhiloxCudaState rng_engine_inputs = gen->philox_musa_state(32 * batch_size);
   philox_seed = rng_engine_inputs.seed_.val;
   philox_offset = rng_engine_inputs.offset_.val;
 
-  const c10::musa::OptionalMUSAGuard device_guard(device);
-  auto stream = at::musa::getCurrentMUSAStream();
-  musaError_t status = MusaTopKTopPSamplingFromProb<float, int>(
+  const c10::cuda::OptionalCUDAGuard device_guard(device);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  cudaError_t status = MusaTopKTopPSamplingFromProb<float, int>(
       static_cast<float*>(probs.data_ptr()),
       has_top_k_arr ? static_cast<int*>(maybe_top_k_arr->data_ptr()) : nullptr,
       has_top_p_arr ? static_cast<float*>(maybe_top_p_arr->data_ptr()) : nullptr,
@@ -377,6 +360,6 @@ void musa_top_k_top_p_sampling_from_probs(
       philox_offset,
       stream);
   TORCH_CHECK(
-      status == musaSuccess,
-      "MusaTopKTopPSamplingFromProb failed with error code " + std::string(musaGetErrorString(status)));
+      status == cudaSuccess,
+      "MusaTopKTopPSamplingFromProb failed with error code " + std::string(cudaGetErrorString(status)));
 }

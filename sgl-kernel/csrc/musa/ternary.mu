@@ -1,20 +1,3 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 #include <torch/all.h>
 
 #include "musa/dispatch_utils.h"
@@ -70,7 +53,7 @@ void fused_mul_add(torch::Tensor &output, torch::Tensor &self,
               "self's dtype should be in float/half/bfloat16");
 
   // device guard
-  const at::musa::OptionalMUSAGuard device_guard(device_of(self));
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(self));
 
   // Suppose the uncontiguous elementwise is much slower
   if C10_UNLIKELY (!self.is_contiguous()) {
@@ -92,7 +75,7 @@ void fused_mul_add(torch::Tensor &output, torch::Tensor &self,
   }
   size_t nr_block = ceil_div(numel, max_load_vec * thread_per_block);
 
-  const musaStream_t stream = at::musa::getCurrentMUSAStream();
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   switch (self.scalar_type()) {
   case at::ScalarType::Float:

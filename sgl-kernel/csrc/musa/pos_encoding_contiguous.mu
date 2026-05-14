@@ -1,20 +1,3 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 #include <torch/all.h>
 
 #include "musa.h"
@@ -126,7 +109,7 @@ __global__ void batched_rotary_embedding_kernel_contiguous(
     const int64_t* __restrict__ cos_sin_cache_offsets,  // [num_tokens]
     const int rot_dim,
     const int64_t query_token_stride, const int64_t query_head_stride,
-    const int64_t query_dim_stride,  // stride for each dimension
+    const int64_t query_dim_stride,  // 添加各维度步长
     const int64_t key_token_stride, const int64_t key_head_stride,
     const int64_t key_dim_stride,
     const int num_heads, const int num_kv_heads, const int head_size) {
@@ -174,8 +157,8 @@ void rotary_embedding_contiguous(
   dim3 grid(num_tokens);
   dim3 block(std::min<int64_t>(num_heads * rot_dim / 2, 512));
 
-  const at::musa::OptionalMUSAGuard device_guard(device_of(query));
-  const musaStream_t stream = at::musa::getCurrentMUSAStream();
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   MUSA_DISPATCH_FLOATING_TYPES(query.scalar_type(), "rotary_embedding_contiguous", [&] {
     if (is_neox) {
@@ -233,8 +216,8 @@ void batched_rotary_embedding_contiguous(
   dim3 grid(num_tokens);
   dim3 block(std::min<int64_t>(num_heads * rot_dim / 2, 512));
 
-  const at::musa::OptionalMUSAGuard device_guard(device_of(query));
-  const musaStream_t stream = at::musa::getCurrentMUSAStream();
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   MUSA_DISPATCH_FLOATING_TYPES(query.scalar_type(), "batched_rotary_embedding_contiguous", [&] {
     if (is_neox) {

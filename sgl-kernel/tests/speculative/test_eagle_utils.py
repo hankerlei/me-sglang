@@ -1,3 +1,4 @@
+import os
 import sys
 
 import pytest
@@ -90,4 +91,4 @@ def test_verify_tree_greedy():
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
+    pytest.main([__file__])

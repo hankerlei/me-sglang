@@ -111,10 +111,18 @@ def musa_fused_gemv(
 
     if use_rms_norm:
         if gamma is None:
-            assert False, "rms_norm gamma is None!"
+            assert False, "rms_norm gamm is None!"
 
     # fp8 grouped matmul
     if qweight.dtype == torch.float8_e4m3fn:
+        # x: [m, k]
+        # qweight: [n, k]
+        # x_scales: [m, k / 128]
+        # qweight: [n / 128, k / 128]
+        # assert x_scales is not None, "FP8 grouped matmul x scales is None!"
+        assert (
+            qweight.dtype == torch.float8_e4m3fn
+        ), "FP8 grouped matmul weight only support float8_e4m3fn!"
         assert qweight_scales is not None, "FP8 grouped matmul weight scales is None!"
         output = torch.empty(out_shape, device=x.device, dtype=torch.bfloat16)
         torch.ops.sgl_kernel.musa_fused_gemv(
@@ -132,6 +140,8 @@ def musa_fused_gemv(
         return output
     # w4a16 gemv
     elif qweight_scales is not None:
+        # qweight: [out, in/8]
+        # scales: [out, in / group_size]
         assert (
             x.dtype == torch.bfloat16 or x.dtype == torch.float16
         ), "W4A16 gemv only support bfloat16 or float16!"

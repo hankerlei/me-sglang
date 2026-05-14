@@ -1,21 +1,35 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
+/* Copyright @2020-2024 Moore Threads Technology Co., Ltd("Moore Threads"). All
+ * rights reserved.
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
+ * This software ("this software and its documentations" or "the software") is
+ * protected by Copyright and the information contained herein is confidential.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * The software contained herein is PROPRIETARY to Moore Threads and is being
+ * provided under the terms and conditions of a form of Moore Threads software
+ * license agreement by and between Moore Threads and Licensee ("License
+ * Agreement") or electronically accepted by Licensee. Notwithstanding any
+ * terms or conditions to the contrary in the License Agreement, copy or
+ * disclosure of the software to any third party without the express written
+ * consent of Moore Threads is prohibited.
  *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * NOTWITHSTANDING ANY TERMS OR CONDITIONS TO THE CONTRARY IN THE LICENSE
+ * AGREEMENT, MOORE THREADS MAKES NO REPRESENTATION ABOUT ANY WARRANTIES,
+ * INCLUDING BUT NOT LIMITED TO THE SUITABILITY OF THE SOFTWARE FOR ANY
+ * PURPOSE. IT IS PROVIDED "AS IS" WITHOUT EXPRESS OR IMPLIED WARRANTY OF
+ * ANY KIND. MOORE THREADS DISCLAIMS ALL WARRANTIES WITH REGARD TO THE
+ * SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY,
+ * NONINFRINGEMENT, AND FITNESS FOR A PARTICULAR PURPOSE.
+ * NOTWITHSTANDING ANY TERMS OR CONDITIONS TO THE CONTRARY IN THE
+ * LICENSE AGREEMENT, IN NO EVENT SHALL MOORE THREADS BE LIABLE FOR ANY
+ * SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, OR ANY
+ * DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+ * ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THE SOFTWARE.
  */
 
-#pragma once
+#ifndef INCLUDE_MUDNN_API_INTEGER_SUBBYTE_H_
+#define INCLUDE_MUDNN_API_INTEGER_SUBBYTE_H_
 
 #include <limits>
 #include <type_traits>
@@ -47,3 +61,5 @@ struct integer_subbyte {
 };
 
 }  // namespace musa::dnn
+
+#endif  // INCLUDE_MUDNN_API_INTEGER_SUBBYTE_H_

@@ -1,18 +1,31 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
+/* Copyright @2020-2024 Moore Threads Technology Co., Ltd("Moore Threads"). All
+ * rights reserved.
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
+ * This software ("this software and its documentations" or "the software") is
+ * protected by Copyright and the information contained herein is confidential.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * The software contained herein is PROPRIETARY to Moore Threads and is being
+ * provided under the terms and conditions of a form of Moore Threads software
+ * license agreement by and between Moore Threads and Licensee ("License
+ * Agreement") or electronically accepted by Licensee. Notwithstanding any
+ * terms or conditions to the contrary in the License Agreement, copy or
+ * disclosure of the software to any third party without the express written
+ * consent of Moore Threads is prohibited.
  *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * NOTWITHSTANDING ANY TERMS OR CONDITIONS TO THE CONTRARY IN THE LICENSE
+ * AGREEMENT, MOORE THREADS MAKES NO REPRESENTATION ABOUT ANY WARRANTIES,
+ * INCLUDING BUT NOT LIMITED TO THE SUITABILITY OF THE SOFTWARE FOR ANY
+ * PURPOSE. IT IS PROVIDED "AS IS" WITHOUT EXPRESS OR IMPLIED WARRANTY OF
+ * ANY KIND. MOORE THREADS DISCLAIMS ALL WARRANTIES WITH REGARD TO THE
+ * SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY,
+ * NONINFRINGEMENT, AND FITNESS FOR A PARTICULAR PURPOSE.
+ * NOTWITHSTANDING ANY TERMS OR CONDITIONS TO THE CONTRARY IN THE
+ * LICENSE AGREEMENT, IN NO EVENT SHALL MOORE THREADS BE LIABLE FOR ANY
+ * SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, OR ANY
+ * DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+ * ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THE SOFTWARE.
  */
 
 #pragma once
@@ -21,6 +34,7 @@
 
 // #include "mudnn_config.h"
 // #include "mudnn/api/impl_base.h"
+#include "musa/ai_qint8.h"
 #include "musa/integer_subbyte.h"
 
 #ifdef __MTGPU__
@@ -97,6 +111,10 @@ SELF_VEC_DEF(float16_t, Half2, Half4)
 #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 220 || !defined(__MUSA_ARCH__))
 SELF_VEC_DEF(bfloat16_t, Bhalf2, Bhalf4)
 #endif
+// #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 310 || !defined(__MUSA_ARCH__))
+// SELF_VEC_DEF(fp8_e5m2_t, E5m2x2, E5m2x4)
+// SELF_VEC_DEF(fp8_e4m3_t, E4m3x2, E4m3x4)
+// #endif
 
 #define GEN_VECTYPE(_CTYPE, _VECTYPE, _BYTES, _VLEN)                           \
   struct ATTR_ALIGNED(_BYTES) _VECTYPE {                                       \
@@ -125,6 +143,14 @@ GEN_VECTYPE(bfloat16_t, Bhalf8, 16, 8);
 GEN_VECTYPE(bfloat16_t, Bhalf16, 32, 16);
 GEN_VECTYPE(bfloat16_t, Bhalf32, 64, 32);
 #endif
+// #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 310 || !defined(__MUSA_ARCH__))
+// GEN_VECTYPE(fp8_e4m3_t, E4m3x8, 8, 8);
+// GEN_VECTYPE(fp8_e4m3_t, E4m3x16, 16, 16);
+// GEN_VECTYPE(fp8_e4m3_t, E4m3x32, 32, 32);
+// GEN_VECTYPE(fp8_e5m2_t, E5m2x8, 8, 8);
+// GEN_VECTYPE(fp8_e5m2_t, E5m2x16, 16, 16);
+// GEN_VECTYPE(fp8_e5m2_t, E5m2x32, 32, 32);
+// #endif
 GEN_VECTYPE(int32_t, Int8, 32, 8);
 GEN_VECTYPE(int64_t, Long8, 64, 8);
 GEN_VECTYPE(int64_t, Long16, 128, 16);
@@ -155,6 +181,10 @@ INST(float16_t, Half2, Half4);
 #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 220 || !defined(__MUSA_ARCH__))
 INST(bfloat16_t, Bhalf2, Bhalf4);
 #endif
+// #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 310 || !defined(__MUSA_ARCH__))
+// INST(fp8_e5m2_t, E5m2x2, E5m2x4);
+// INST(fp8_e4m3_t, E4m3x2, E4m3x4);
+// #endif
 INST(int32_t, int2, int4);
 INST(uint32_t, uint2, uint4);
 INST(int8_t, char2, char4);
@@ -184,12 +214,28 @@ template <> struct DeduceVectorizedType<bfloat16_t> {
   using Type = _Float16;
 };
 #endif
+// #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 310 || !defined(__MUSA_ARCH__))
+// template <> struct DeduceVectorizedType<fp8_e4m3_t> {
+//   using Type = int8_t;
+// };
+// template <> struct DeduceVectorizedType<fp8_e5m2_t> {
+//   using Type = int8_t;
+// };
+// #endif
+template <> struct DeduceVectorizedType<qint8_t> {
+  using Type = int8_t;
+};
 
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310 // MUSIFY_EXCL_LINE
 #define LD_BYP_SLC(_BITS, _BYTES)                                              \
   VecType dst;                                                                 \
   const BaseType *addr = ptr + idx;                                            \
-  __lsu_ld_cache_hint(addr,0,2,1,1);                                           \
+  asm volatile("LSU.LD.B" #_BITS " %0, %1, _, " #_BYTES                        \
+               ", 1, 1, inner_persist=0, "                                     \
+               "outer_persist=2, chrnt=l2_l3, slc=byp, persist=0, "            \
+               "stride_add_first=0"                                            \
+               : "=R"(dst)                                                     \
+               : "R"(addr));                                                   \
   return dst;
 #else
 #define LD_BYP_SLC(_BITS, _BYTES) return *(VecType *)(ptr + idx);
@@ -341,6 +387,20 @@ DEF_VECT(bfloat16_t, Bhalf8);
 DEF_VECT(bfloat16_t, Bhalf16);
 DEF_VECT(bfloat16_t, Bhalf32);
 #endif
+// #if defined(__MUSACC__) && (__MUSA_ARCH__ >= 310 || !defined(__MUSA_ARCH__))
+// DEF_VECT(fp8_e4m3_t, fp8_e4m3_t);
+// DEF_VECT(fp8_e4m3_t, E4m3x2);
+// DEF_VECT(fp8_e4m3_t, E4m3x4);
+// DEF_VECT(fp8_e4m3_t, E4m3x8);
+// DEF_VECT(fp8_e4m3_t, E4m3x16);
+// DEF_VECT(fp8_e4m3_t, E4m3x32);
+// DEF_VECT(fp8_e5m2_t, fp8_e5m2_t);
+// DEF_VECT(fp8_e5m2_t, E5m2x2);
+// DEF_VECT(fp8_e5m2_t, E5m2x4);
+// DEF_VECT(fp8_e5m2_t, E5m2x8);
+// DEF_VECT(fp8_e5m2_t, E5m2x16);
+// DEF_VECT(fp8_e5m2_t, E5m2x32);
+// #endif
 DEF_VECT(bool, char);
 DEF_VECT(bool, char2);
 DEF_VECT(bool, char3);
@@ -353,6 +413,12 @@ DEF_VECT(int8_t, char3);
 DEF_VECT(int8_t, char4);
 DEF_VECT(int8_t, Char8);
 DEF_VECT(int8_t, Char16);
+DEF_VECT(qint8_t, int8_t);
+DEF_VECT(qint8_t, char2);
+DEF_VECT(qint8_t, char3);
+DEF_VECT(qint8_t, char4);
+DEF_VECT(qint8_t, Char8);
+DEF_VECT(qint8_t, Char16);
 DEF_VECT(uint8_t, uint8_t);
 DEF_VECT(uint8_t, uchar2);
 DEF_VECT(uint8_t, uchar3);
@@ -419,6 +485,10 @@ template <typename T> struct ComputeDType {
 };
 template <> struct ComputeDType<bool> {
   using Type = bool;
+};
+// qint type calculate as float
+template <> struct ComputeDType<qint8_t> {
+  using Type = float;
 };
 
 // static inline bool check_qint8_only_scale(CTR x) {

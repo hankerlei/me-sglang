@@ -1,3 +1,4 @@
+import os
 import sys
 
 import pytest
@@ -130,4 +131,4 @@ def test_tree_speculative_sampling_target_only(
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
+    pytest.main([__file__])

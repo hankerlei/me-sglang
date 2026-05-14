@@ -1,20 +1,3 @@
-/*
- * Copyright (c) 2020-2026, Moore Threads Technology Co., Ltd("Moore Threads").
- * All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 #include <musa_runtime.h>
 #include <cassert>
 #include <mutex>
@@ -202,7 +185,8 @@ using namespace musa::dnn;
                     RUN_ROUNTE_WEIGHT(float16_t, float16_t, float, CAL_MOE_GEMV) \
                 } \
             } \
-            TORCH_CHECK(false, "no support on moe gemv"); \
+            printf("no support on moe gemv\n"); \
+            assert(false); \
         }; \
     }
 
@@ -251,7 +235,8 @@ using namespace musa::dnn;
                     } \
                 } \
             } \
-            TORCH_CHECK(false, "no support on moe gemv"); \
+            printf("no support on moe gemv\n"); \
+            assert(false); \
         }; \
     }
 
@@ -299,7 +284,6 @@ __global__ void musa_gemv_kernel(
         >
     >;
     using BVec = typename VecType<BVecSType, b_vec_bits>::Ttype;
-    using fp8x4_vec = unsigned char __attribute__((vector_size(4)));
 
     int token_idx = blockIdx.z;
     int expert_idx = blockIdx.y;
@@ -423,14 +407,14 @@ __global__ void musa_gemv_kernel(
                 _float_v4 a_float4;
                 _float_v4 b_float4;
                 if constexpr (fuse_castfp8) {
-                    b_halfv4 = __musa_e4m32f16_rn_bst4(reinterpret_cast<const fp8x4_vec*>(b_reg)[i]);
+                    asm("CVT.RTE.DENORM.BST4 %0.f16, %1.e4m3;" : "=R"(b_halfv4):"R"(reinterpret_cast<float*>(b_reg)[i]));
                     #pragma unroll
                     for (int j = 0; j < 4; j++) {
                         cur_thread_sum[i] += scale_val * float(a_reg[i * 4 + j]) * (b_halfv4[j]);
                     }
                 } else {
-                    a_halfv4 = __musa_e4m32f16_rn_bst4(reinterpret_cast<const fp8x4_vec*>(a_reg)[i]);
-                    b_halfv4 = __musa_e4m32f16_rn_bst4(reinterpret_cast<const fp8x4_vec*>(b_reg)[i]);
+                    asm("CVT.RTE.DENORM.BST4 %0.f16, %1.e4m3;" : "=R"(a_halfv4):"R"(reinterpret_cast<float*>(a_reg)[i]));
+                    asm("CVT.RTE.DENORM.BST4 %0.f16, %1.e4m3;" : "=R"(b_halfv4):"R"(reinterpret_cast<float*>(b_reg)[i]));
                     #pragma unroll
                     for (int j = 0; j < 4; j++) {
                         cur_thread_sum[i] += scale_val * (a_halfv4[j]) * (b_halfv4[j]);
@@ -470,7 +454,8 @@ __global__ void musa_gemv_kernel(
         }
     }
 
-    if constexpr (BLOCK_N > ThreadNumPerWarp) {
+    if (BLOCK_N > ThreadNumPerWarp) {
+        printf("BLOCK_N must less than ThreadNumPerWarp\n");
         return;
     }
 
@@ -636,13 +621,10 @@ void musa_fused_gemv(
         }
     }
 
-    BlockConfig best_config_storage;
+    BlockConfig* best_config = new BlockConfig{32, 1, -1.0f, false};
     if (current_arch < 300) {
-        best_config_storage = {128, 1, -1.0f, false};
-    } else {
-        best_config_storage = {32, 1, -1.0f, false};
+        best_config = new BlockConfig{128, 1, -1.0f, false};
     }
-    BlockConfig* best_config = &best_config_storage;
     for (auto& config : configs) {
         if (config.valid && config.score > best_config->score) {
             best_config = &config;
@@ -792,13 +774,10 @@ void fused_moe_gemv(
         }
     }
 
-    BlockConfig best_config_storage;
+    BlockConfig* best_config = new BlockConfig{32, 1, -1.0f, false};
     if (current_arch < 300) {
-        best_config_storage = {128, 1, -1.0f, false};
-    } else {
-        best_config_storage = {32, 1, -1.0f, false};
+        best_config = new BlockConfig{128, 1, -1.0f, false};
     }
-    BlockConfig* best_config = &best_config_storage;
 
     for (auto& config : configs) {
         if (config.valid && config.score > best_config->score) {
