@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
+def _is_musa_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "musa"
+
+
 def make_name(name: str) -> str:
     return f"dpsk_v4_{name}"
 
@@ -757,6 +761,14 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
+    if _is_musa_tensor(input):
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+            silu_and_mul_clamp_musa,
+        )
+
+        silu_and_mul_clamp_musa(input, output, swiglu_limit)
+        return
+
     #module = _jit_silu_and_mul_clamp_module(input.dtype)
     module = _jit_silu_and_mul_clamp_tmp_module(input.dtype)
     module.run(input, output, float(swiglu_limit))
@@ -774,6 +786,25 @@ def silu_and_mul_masked_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
+    if _is_musa_tensor(input):
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+            silu_and_mul_masked_post_quant_musa,
+        )
+
+        silu_and_mul_masked_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            masked_m,
+            scale_ue8m0,
+            topk,
+            transposed,
+            swiglu_limit,
+            swizzle,
+        )
+        return
+
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_varlen_module(
         quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit
@@ -799,6 +830,23 @@ def silu_and_mul_contig_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
+    if _is_musa_tensor(input):
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+            silu_and_mul_contig_post_quant_musa,
+        )
+
+        silu_and_mul_contig_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            scale_ue8m0,
+            transposed,
+            swiglu_limit,
+            swizzle,
+        )
+        return
+
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_contig_module(
         quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit

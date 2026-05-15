@@ -1,6 +1,13 @@
 """DeepSeekV4 MUSA operator wrappers used by the local DSV4 port."""
 
 from .cache_ops import fused_store_cache_musa
+
+from .swiglu_quant_ops import (
+    silu_and_mul_clamp_musa,
+    silu_and_mul_contig_post_quant_musa,
+    silu_and_mul_masked_post_quant_musa,
+    silu_and_mul_musa,
+)
 from .hc_head_ops import (
     HcHeadTileLangConfig,
     hc_head_linear_tilelang,

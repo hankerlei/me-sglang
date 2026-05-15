@@ -28,6 +28,7 @@ try:
 except:
     pass
 
+from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.utils import (
     ceil_align,
@@ -116,6 +117,50 @@ else:
     fp8_dtype = torch.float8_e4m3fn
     fp8_max = torch.finfo(fp8_dtype).max
 fp8_min = -fp8_max
+
+
+def _try_tilekernels_per_token_cast_musa(
+    x: torch.Tensor,
+    group_size: int,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+    fuse_silu_and_mul: bool,
+    masked_m: Optional[torch.Tensor],
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.get()):
+        return None
+    if (
+        x.dim() != 2
+        or x.shape[0] == 0
+        or group_size != 128
+        or column_major_scales
+        or scale_tma_aligned
+        or scale_ue8m0
+        or fuse_silu_and_mul
+        or masked_m is not None
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return None
+
+    try:
+        import tile_kernels.quant as tile_quant
+
+        quantized, scale = tile_quant.per_token_cast(
+            x,
+            "e4m3",
+            num_per_channels=group_size,
+            use_tma_aligned_col_major_sf=False,
+            round_sf=False,
+            use_packed_ue8m0=False,
+        )
+    except Exception:
+        return None
+
+    expected_scale_shape = x.shape[:-1] + (x.shape[-1] // group_size,)
+    if quantized.shape != x.shape or scale.shape != expected_scale_shape:
+        return None
+    return quantized, scale.to(torch.float32)
 
 
 @register_custom_op(mutates_args=["C"])
@@ -496,6 +541,18 @@ def sglang_per_token_group_quant_fp8(
         x.shape[-1] % group_size == 0
     ), "the last dimension of `x` cannot be divisible by `group_size`"
     assert x.is_contiguous(), "`x` is not contiguous"
+
+    tile_result = _try_tilekernels_per_token_cast_musa(
+        x,
+        group_size,
+        column_major_scales,
+        scale_tma_aligned,
+        scale_ue8m0,
+        fuse_silu_and_mul,
+        masked_m,
+    )
+    if tile_result is not None:
+        return tile_result
 
     out_shape = (*x.shape[:-1], x.shape[-1] // (2 if fuse_silu_and_mul else 1))
 
@@ -2153,4 +2210,3 @@ if _is_cuda:
     @register_fake_if_exists("sgl_kernel::sgl_per_token_quant_fp8")
     def _(input, output_q, output_s):
         return
-
