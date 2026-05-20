@@ -112,14 +112,19 @@ def _try_prenorm_backend(
     *,
     mhc_mult3: int,
 ) -> tuple[bool, torch.Tensor, torch.Tensor]:
-    from .mhc_prenorm_ops import mhc_prenorm_gemm_sqrsum
+    from .mhc_prenorm_ops import (
+        mhc_prenorm_gemm_sqrsum,
+        select_mhc_prenorm_split_k,
+    )
 
     split_k = None
     if (
         envs.SGLANG_OPT_MHC_PRENORM_SPLIT_K.get() == 0
         and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM_SPLIT_K.get() == 0
     ):
-        split_k = 32 if residual_flat.shape[0] <= 64 else 16
+        split_k = select_mhc_prenorm_split_k(
+            residual_flat.shape[0], residual_flat.shape[1] * residual_flat.shape[2]
+        )
 
     d_out, s_out = mhc_prenorm_gemm_sqrsum(
         residual_flat.view(residual_flat.shape[0], -1),

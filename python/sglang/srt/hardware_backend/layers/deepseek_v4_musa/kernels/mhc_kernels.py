@@ -40,6 +40,15 @@ def _mhc_pass_configs(tilelang, mode: str = "burst"):
     return pass_configs
 
 
+def _mhc_tme_ws_pass_configs(tilelang):
+    return {
+        tilelang.PassConfigKey.TL_ENABLE_MUSA_TMA_PREFETCH: True,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False,
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+    }
+
+
 @lru_cache(maxsize=None)
 def _tilelang_mhc_pre_norm_fn_fwd_mul_kernel(
     mhc_mult3: int,
@@ -292,7 +301,7 @@ def _tilelang_mhc_prenorm_splitk_barrierpipe_kernel(
                 stage = pz % num_stages
                 with T.ws(1):
                     T.mbarrier_wait_parity(
-                        mbarrier=mbars[stage + num_stages],
+                        mbarrier=mbars[pz % num_stages + num_stages],
                         parity=((pz // num_stages) % num_stages) ^ 1,
                     )
                     for i, k in T.Parallel(token_block, hidden_block):
@@ -321,7 +330,7 @@ def _tilelang_mhc_prenorm_splitk_barrierpipe_kernel(
                             sq_part4[i, j] += v * v
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                     )
@@ -459,7 +468,7 @@ def _tilelang_mhc_prenorm_splitk_atomic_kernel(
                             sq_part4[i, j] += v * v
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                     )
@@ -499,7 +508,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_kernel(
     split_size = hc_hidden_size // split_k
     assert split_size % hidden_block == 0
     assert hidden_block in (8, 16, 32)
-    assert num_stages == 2
+    assert num_stages in (2, 3)
     assert token_block in (16, 32)
 
     num_tokens = T.dynamic("num_tokens")
@@ -553,7 +562,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[stage])
 
@@ -568,7 +577,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_kernel(
                             sq_part4[i, j] += v * v
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,
@@ -621,6 +630,1651 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_kernel(
                     out[t, lane] = acc[0]
 
     return mhc_prenorm_splitk_fn_tme_stage_0, mhc_prenorm_splitk_fn_tme_stage_1
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_fn_tme_castwg_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 32,
+    hidden_block: int = 32,
+    num_stages: int = 2,
+    threads: int = 384,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert hidden_block in (32, 64, 128)
+    assert num_stages == 2
+    assert token_block in (16, 32)
+    assert threads >= 384
+
+    num_tokens = T.dynamic("num_tokens")
+    mbarrier_list = [128, 128, 128]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_fn_tme_castwg_stage0",
+        pass_configs={},
+    )
+    def mhc_prenorm_splitk_fn_tme_castwg_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, mhc_mult3), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_shared = T.alloc_shared((num_stages, token_block, hidden_block), T.float32)
+            fn_shared = T.alloc_shared((num_stages, 32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(0):
+                T.clear(out_frag)
+                T.clear(sq_part4)
+
+            for pz in range(split_size // hidden_block):
+                stage = pz % num_stages
+                x_ready = stage
+                fn_ready = stage + num_stages
+                done = stage + num_stages * 2
+
+                with T.ws(1):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[done],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        t = px * token_block + i
+                        x_shared[stage, i, k] = T.if_then_else(
+                            t < num_tokens,
+                            T.cast(x[t, k_base + pz * hidden_block + k], T.float32),
+                            0,
+                        )
+                    T.mbarrier_arrive(mbarrier=mbars[x_ready])
+
+                with T.ws(2):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[done],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.copy(
+                        fn[
+                            0:32,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        fn_shared[pz % num_stages, :, :],
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[fn_ready])
+
+                with T.ws(0):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[x_ready],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[fn_ready],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    for jj in T.serial(hidden_block // 4):
+                        for i, j in T.Parallel(token_block, 4):
+                            v = x_shared[stage, i, jj * 4 + j]
+                            sq_part4[i, j] += v * v
+                    T.gemm(
+                        x_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
+                        out_frag,
+                        clear_accum=False,
+                        transpose_B=True,
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[done])
+
+            with T.ws(0):
+                sq_l = T.alloc_fragment((token_block,), T.float32)
+                T.reduce_sum(sq_part4, sq_l)
+                for i in T.Parallel(token_block):
+                    t = px * token_block + i
+                    if t < num_tokens:
+                        sqrsum_partial[bz, t] = sq_l[i]
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_fn_tme_castwg_stage1",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_fn_tme_castwg_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, mhc_mult3), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_fn_tme_castwg_stage_0,
+        mhc_prenorm_splitk_fn_tme_castwg_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_x_tme_cast_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 32,
+    hidden_block: int = 128,
+    num_stages: int = 2,
+    threads: int = 384,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert hidden_block in (64, 128)
+    assert num_stages == 2
+    assert token_block == 32
+    assert threads >= 384
+
+    num_tokens = T.dynamic("num_tokens")
+    mbarrier_list = [128, 128, 128] * num_stages
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_x_tme_cast_stage0",
+        pass_configs=_mhc_tme_ws_pass_configs(tilelang),
+    )
+    def mhc_prenorm_splitk_x_tme_cast_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, mhc_mult3), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_shared = T.alloc_shared((token_block, hidden_block), T.bfloat16)
+            x_fp32_shared = T.alloc_shared((token_block, hidden_block), T.float32)
+            fn_shared = T.alloc_shared((32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(0):
+                T.clear(out_frag)
+                T.clear(sq_part4)
+
+            for pz in range(split_size // hidden_block):
+                with T.ws(1):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[2],
+                        parity=(pz % 2) ^ 1,
+                    )
+                    T.copy(
+                        x[
+                            px * token_block : (px + 1) * token_block,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        x_bf16_shared,
+                        barrier=mbars[0],
+                        annotations={"musa_tma_k_major": T.int32(1)},
+                    )
+                    T.copy(
+                        fn[
+                            0:32,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        fn_shared,
+                        barrier=mbars[1],
+                        eviction_policy="evict_first",
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[0])
+                    T.mbarrier_arrive(mbarrier=mbars[1])
+
+                with T.ws(0):
+                    T.mbarrier_wait_parity(mbarrier=mbars[0], parity=pz % 2)
+                    T.mbarrier_wait_parity(mbarrier=mbars[1], parity=pz % 2)
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        x_fp32_shared[i, k] = T.cast(x_bf16_shared[i, k], T.float32)
+                    for jj in T.serial(hidden_block // 4):
+                        for i, j in T.Parallel(token_block, 4):
+                            # GEMM consumes x_fp32_shared through SQMMA layout.
+                            # Scalar sqsum must read the TME-loaded bf16 tile
+                            # directly; scalar reads from x_fp32_shared are not
+                            # layout-equivalent after GEMM lowering.
+                            v = T.cast(x_bf16_shared[i, jj * 4 + j], T.float32)
+                            sq_part4[i, j] += v * v
+                    T.gemm(
+                        x_fp32_shared,
+                        fn_shared,
+                        out_frag,
+                        clear_accum=False,
+                        transpose_B=True,
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[2])
+
+            with T.ws(0):
+                sq_l = T.alloc_fragment((token_block,), T.float32)
+                T.reduce_sum(sq_part4, sq_l)
+                for i in T.Parallel(token_block):
+                    t = px * token_block + i
+                    if t < num_tokens:
+                        sqrsum_partial[bz, t] = sq_l[i]
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_x_tme_cast_stage1",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_x_tme_cast_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, mhc_mult3), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_x_tme_cast_stage_0,
+        mhc_prenorm_splitk_x_tme_cast_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_deepgemm_like_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 64,
+    hidden_block: int = 32,
+    num_stages: int = 3,
+    threads: int = 256,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert token_block == 32
+    assert hidden_block == 32
+    assert num_stages == 2
+
+    num_tokens = T.dynamic("num_tokens")
+    mbarrier_list = [128, 128] * num_stages
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_deepgemm_like_stage0",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_deepgemm_like_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.bfloat16
+            )
+            x_fp32_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.float32
+            )
+            fn_shared = T.alloc_shared((num_stages, 32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(0):
+                T.clear(out_frag)
+                T.clear(sq_part4)
+
+            for pz in range(split_size // hidden_block):
+                stage = pz % num_stages
+                with T.ws(1):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[stage + num_stages],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        t = px * token_block + i
+                        x_bf16_shared[pz % num_stages, i, k] = T.if_then_else(
+                            t < num_tokens,
+                            x[t, k_base + pz * hidden_block + k],
+                            0,
+                        )
+                    T.copy(
+                        fn[
+                            0:32,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        fn_shared[pz % num_stages, :, :],
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[stage])
+
+                with T.ws(0):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[stage],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        x_fp32_shared[pz % num_stages, i, k] = T.cast(
+                            x_bf16_shared[pz % num_stages, i, k], T.float32
+                        )
+                    for jj in T.serial(hidden_block // 4):
+                        for i, j in T.Parallel(token_block, 4):
+                            v = x_fp32_shared[stage, i, jj * 4 + j]
+                            sq_part4[i, j] += v * v
+                    T.gemm(
+                        x_fp32_shared[pz % num_stages, :, :],
+                        fn_shared[pz % num_stages, :, :],
+                        out_frag,
+                        clear_accum=False,
+                        transpose_B=True,
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[stage + num_stages])
+
+            with T.ws(0):
+                sq_l = T.alloc_fragment((token_block,), T.float32)
+                T.reduce_sum(sq_part4, sq_l)
+                for i in T.Parallel(token_block):
+                    t = px * token_block + i
+                    if t < num_tokens:
+                        sqrsum_partial[bz, t] = sq_l[i]
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_deepgemm_like_stage1",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_deepgemm_like_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_deepgemm_like_stage_0,
+        mhc_prenorm_splitk_deepgemm_like_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v0_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 64,
+    hidden_block: int = 32,
+    num_stages: int = 2,
+    threads: int = 384,
+    split_pipelines: bool = False,
+    reannotate_layout: bool = False,
+    reannotate_x_tma_layout: bool = False,
+):
+    # The reannotation knobs are intentionally private: direct full/x-only
+    # region reannotation is a known-incorrect layout experiment and must not be
+    # surfaced in dispatch or benchmark reporting.
+    import tilelang
+    import tilelang.language as T
+    from tilelang.layout import make_sqmma_swizzled_layout
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert token_block in (32, 64)
+    assert hidden_block == 32
+    assert num_stages in (2, 3)
+    assert threads >= 384
+
+    num_tokens = T.dynamic("num_tokens")
+    if split_pipelines:
+        # Per stage: A ready, B ready, cast ready, A free, B free, cast free.
+        # This is closer to DeepGEMM's independent PipelineA/PipelineB model
+        # while still keeping sqrsum in the cast squad for v0.
+        mbarrier_list = [128, 128, 128, 128, 128, 128] * num_stages
+    else:
+        # Per stage: TME ready, cast ready, consumer done.
+        mbarrier_list = [128, 128, 128] * num_stages
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_relayout_stage0"
+            if reannotate_layout
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_xlayout_stage0"
+            if reannotate_x_tma_layout
+            else
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_ab_stage0"
+            if split_pipelines
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_stage0"
+        ),
+        pass_configs=_mhc_tme_ws_pass_configs(tilelang),
+    )
+    def mhc_prenorm_splitk_deepgemm_ws_like_v0_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.bfloat16
+            )
+            x_fp32_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.float32
+            )
+            fn_shared = T.alloc_shared((num_stages, 32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(2):
+                T.clear(out_frag)
+            with T.ws(1):
+                T.clear(sq_part4)
+
+            for pz in range(split_size // hidden_block):
+                if split_pipelines:
+                    with T.ws(0):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages * 3],
+                            parity=((pz // num_stages) % num_stages) ^ 1,
+                        )
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages * 4],
+                            parity=((pz // num_stages) % num_stages) ^ 1,
+                        )
+                        T.annotate_layout(
+                            {
+                                x_bf16_shared[
+                                    pz % num_stages, :, :
+                                ]: make_sqmma_swizzled_layout(
+                                    x_bf16_shared[pz % num_stages, :, :],
+                                    k_major=True,
+                                ),
+                            },
+                            allow_reannotation=True,
+                            allow_buffer_region=True,
+                        )
+                        T.copy(
+                            x[
+                                px * token_block : (px + 1) * token_block,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            x_bf16_shared[pz % num_stages, :, :],
+                            barrier=mbars[pz % num_stages],
+                            annotations={"musa_tma_k_major": T.int32(1)},
+                        )
+                        T.copy(
+                            fn[
+                                0:32,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            fn_shared[pz % num_stages, :, :],
+                            barrier=mbars[pz % num_stages + num_stages],
+                            eviction_policy="evict_first",
+                        )
+                        T.mbarrier_arrive(mbarrier=mbars[pz % num_stages])
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages]
+                        )
+
+                    with T.ws(1):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages * 5],
+                            parity=((pz // num_stages) % num_stages) ^ 1,
+                        )
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages],
+                            parity=(pz // num_stages) % num_stages,
+                        )
+                        for i, k in T.Parallel(token_block, hidden_block):
+                            x_fp32_shared[pz % num_stages, i, k] = T.cast(
+                                x_bf16_shared[pz % num_stages, i, k], T.float32
+                            )
+                        for jj in T.serial(hidden_block // 4):
+                            for i, j in T.Parallel(token_block, 4):
+                                v = x_fp32_shared[pz % num_stages, i, jj * 4 + j]
+                                sq_part4[i, j] += v * v
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages * 3]
+                        )
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages * 2]
+                        )
+
+                    with T.ws(2):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages],
+                            parity=(pz // num_stages) % num_stages,
+                        )
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages * 2],
+                            parity=(pz // num_stages) % num_stages,
+                        )
+                        T.gemm(
+                            x_fp32_shared[pz % num_stages, :, :],
+                            fn_shared[pz % num_stages, :, :],
+                            out_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            wg_wait=-1,
+                        )
+                        T.wait_wgmma(0)
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages * 4]
+                        )
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages * 5]
+                        )
+                else:
+                    with T.ws(0):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages * 2],
+                            parity=((pz // num_stages) % num_stages) ^ 1,
+                        )
+                        T.annotate_layout(
+                            {
+                                x_bf16_shared[
+                                    pz % num_stages, :, :
+                                ]: make_sqmma_swizzled_layout(
+                                    x_bf16_shared[pz % num_stages, :, :],
+                                    k_major=True,
+                                ),
+                            },
+                            allow_reannotation=True,
+                            allow_buffer_region=True,
+                        )
+                        if reannotate_layout:
+                            T.annotate_layout(
+                                {
+                                    x_bf16_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        x_bf16_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                    fn_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        fn_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                },
+                                allow_reannotation=True,
+                                allow_buffer_region=True,
+                            )
+                        if reannotate_x_tma_layout:
+                            T.annotate_layout(
+                                {
+                                    x_bf16_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        x_bf16_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                },
+                                allow_reannotation=True,
+                                allow_buffer_region=True,
+                            )
+                        T.copy(
+                            x[
+                                px * token_block : (px + 1) * token_block,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            x_bf16_shared[pz % num_stages, :, :],
+                            barrier=mbars[pz % num_stages],
+                            annotations={"musa_tma_k_major": T.int32(1)},
+                        )
+                        T.copy(
+                            fn[
+                                0:32,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            fn_shared[pz % num_stages, :, :],
+                            barrier=mbars[pz % num_stages],
+                            eviction_policy="evict_first",
+                        )
+                        T.mbarrier_arrive(mbarrier=mbars[pz % num_stages])
+
+                    with T.ws(1):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages],
+                            parity=(pz // num_stages) % num_stages,
+                        )
+                        if reannotate_layout:
+                            T.annotate_layout(
+                                {
+                                    x_bf16_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        x_bf16_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                    x_fp32_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        x_fp32_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                },
+                                allow_reannotation=True,
+                                allow_buffer_region=True,
+                            )
+                        for i, k in T.Parallel(token_block, hidden_block):
+                            x_fp32_shared[pz % num_stages, i, k] = T.cast(
+                                x_bf16_shared[pz % num_stages, i, k], T.float32
+                            )
+                        for jj in T.serial(hidden_block // 4):
+                            for i, j in T.Parallel(token_block, 4):
+                                v = x_fp32_shared[pz % num_stages, i, jj * 4 + j]
+                                sq_part4[i, j] += v * v
+                        T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages])
+
+                    with T.ws(2):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[pz % num_stages + num_stages],
+                            parity=(pz // num_stages) % num_stages,
+                        )
+                        if reannotate_layout:
+                            T.annotate_layout(
+                                {
+                                    x_fp32_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        x_fp32_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                    fn_shared[
+                                        pz % num_stages, :, :
+                                    ]: make_sqmma_swizzled_layout(
+                                        fn_shared[pz % num_stages, :, :],
+                                        k_major=True,
+                                    ),
+                                },
+                                allow_reannotation=True,
+                                allow_buffer_region=True,
+                            )
+                        T.gemm(
+                            x_fp32_shared[pz % num_stages, :, :],
+                            fn_shared[pz % num_stages, :, :],
+                            out_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            wg_wait=-1,
+                        )
+                        T.wait_wgmma(0)
+                        T.mbarrier_arrive(
+                            mbarrier=mbars[pz % num_stages + num_stages * 2]
+                        )
+
+            with T.ws(1):
+                sq_l = T.alloc_fragment((token_block,), T.float32)
+                T.reduce_sum(sq_part4, sq_l)
+                for i in T.Parallel(token_block):
+                    t = px * token_block + i
+                    if t < num_tokens:
+                        sqrsum_partial[bz, t] = sq_l[i]
+
+            with T.ws(2):
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_relayout_stage1"
+            if reannotate_layout
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_xlayout_stage1"
+            if reannotate_x_tma_layout
+            else
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_ab_stage1"
+            if split_pipelines
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v0_stage1"
+        ),
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_deepgemm_ws_like_v0_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_deepgemm_ws_like_v0_stage_0,
+        mhc_prenorm_splitk_deepgemm_ws_like_v0_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 64,
+    hidden_block: int = 32,
+    num_stages: int = 2,
+    threads: int = 512,
+    use_bf16_aa_sqrsum: bool = False,
+):
+    # `use_bf16_aa_sqrsum` is intentionally private: the isolated AA probe is
+    # correct, but the fused 4-squad variant can timeout under repeated launch.
+    import tilelang
+    import tilelang.language as T
+    from tilelang.layout import make_sqmma_swizzled_layout
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert token_block == 64
+    assert hidden_block == 32
+    assert num_stages == 2
+    assert threads == 512
+
+    num_tokens = T.dynamic("num_tokens")
+    # Per stage: A ready, B ready, cast ready, A free from cast,
+    # A free from sqrsum, B free from GEMM, fp32 A free from GEMM.
+    mbarrier_list = [128, 128, 128, 128, 128, 128, 128] * num_stages
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v2_4squad_bf16aa_stage0"
+            if use_bf16_aa_sqrsum
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_scalar_stage0"
+        ),
+        pass_configs=_mhc_tme_ws_pass_configs(tilelang),
+    )
+    def mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.bfloat16
+            )
+            x_fp32_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.float32
+            )
+            fn_shared = T.alloc_shared((num_stages, 32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            gram_frag = T.alloc_fragment((token_block, token_block), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(2):
+                if use_bf16_aa_sqrsum:
+                    T.clear(gram_frag)
+                else:
+                    T.clear(sq_part4)
+            with T.ws(3):
+                T.clear(out_frag)
+
+            for pz in range(split_size // hidden_block):
+                with T.ws(0):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages * 3],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages * 4],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages * 5],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.annotate_layout(
+                        {
+                            x_bf16_shared[pz % num_stages, :, :]: make_sqmma_swizzled_layout(
+                                x_bf16_shared[pz % num_stages, :, :],
+                                k_major=True,
+                            ),
+                        },
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    T.copy(
+                        x[
+                            px * token_block : (px + 1) * token_block,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        x_bf16_shared[pz % num_stages, :, :],
+                        barrier=mbars[pz % num_stages],
+                        annotations={"musa_tma_k_major": T.int32(1)},
+                    )
+                    T.copy(
+                        fn[
+                            0:32,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        fn_shared[pz % num_stages, :, :],
+                        barrier=mbars[pz % num_stages + num_stages],
+                        eviction_policy="evict_first",
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages])
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages])
+
+                with T.ws(1):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages * 6],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.mbarrier_wait_parity(mbarrier=mbars[pz % num_stages], parity=(pz // num_stages) % num_stages)
+                    T.annotate_layout(
+                        {
+                            x_bf16_shared[pz % num_stages, :, :]: make_sqmma_swizzled_layout(
+                                x_bf16_shared[pz % num_stages, :, :],
+                                k_major=True,
+                            ),
+                        },
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        x_fp32_shared[pz % num_stages, i, k] = T.cast(
+                            x_bf16_shared[pz % num_stages, i, k], T.float32
+                        )
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages * 2])
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages * 3])
+
+                with T.ws(2):
+                    T.mbarrier_wait_parity(mbarrier=mbars[pz % num_stages], parity=(pz // num_stages) % num_stages)
+                    T.annotate_layout(
+                        {
+                            x_bf16_shared[pz % num_stages, :, :]: make_sqmma_swizzled_layout(
+                                x_bf16_shared[pz % num_stages, :, :],
+                                k_major=True,
+                            ),
+                        },
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    if use_bf16_aa_sqrsum:
+                        T.gemm(
+                            x_bf16_shared[pz % num_stages, :, :],
+                            x_bf16_shared[pz % num_stages, :, :],
+                            gram_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                            wg_wait=-1,
+                        )
+                        T.wait_wgmma(0)
+                    else:
+                        for jj in T.serial(hidden_block // 4):
+                            for i, j in T.Parallel(token_block, 4):
+                                v = T.cast(
+                                    x_bf16_shared[pz % num_stages, i, jj * 4 + j],
+                                    T.float32,
+                                )
+                                sq_part4[i, j] += v * v
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages * 4])
+
+                with T.ws(3):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages + num_stages * 2],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    T.gemm(
+                        x_fp32_shared[pz % num_stages, :, :],
+                        fn_shared[pz % num_stages, :, :],
+                        out_frag,
+                        clear_accum=False,
+                        transpose_B=True,
+                        wg_wait=-1,
+                    )
+                    T.wait_wgmma(0)
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages * 5])
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages * 6])
+
+            with T.ws(2):
+                if use_bf16_aa_sqrsum:
+                    for i, j in T.Parallel(token_block, token_block):
+                        t = px * token_block + i
+                        if i == j and t < num_tokens:
+                            sqrsum_partial[bz, t] = gram_frag[i, j]
+                else:
+                    sq_l = T.alloc_fragment((token_block,), T.float32)
+                    T.reduce_sum(sq_part4, sq_l)
+                    for i in T.Parallel(token_block):
+                        t = px * token_block + i
+                        if t < num_tokens:
+                            sqrsum_partial[bz, t] = sq_l[i]
+
+            with T.ws(3):
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v2_4squad_bf16aa_stage1"
+            if use_bf16_aa_sqrsum
+            else "dsv4_mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_scalar_stage1"
+        ),
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_stage_0,
+        mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_tme_mma_sqsum_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 32,
+    hidden_block: int = 32,
+    num_stages: int = 2,
+    threads: int = 256,
+    use_bf16_aa: bool = False,
+    use_direct_diag: bool = False,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert token_block in (32, 64)
+    assert hidden_block == 32
+    assert num_stages in (2, 3)
+
+    num_tokens = T.dynamic("num_tokens")
+    mbarrier_list = [128, 128] * num_stages
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            "dsv4_mhc_prenorm_splitk_tme_bf16aa_mma_sqsum_stage0"
+            if use_bf16_aa
+            else "dsv4_mhc_prenorm_splitk_tme_diag_mma_sqsum_stage0"
+            if use_direct_diag
+            else "dsv4_mhc_prenorm_splitk_tme_mma_sqsum_stage0"
+        ),
+        pass_configs=_mhc_tme_ws_pass_configs(tilelang),
+    )
+    def mhc_prenorm_splitk_tme_mma_sqsum_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.bfloat16
+            )
+            x_fp32_shared = T.alloc_shared(
+                (num_stages, token_block, hidden_block), T.float32
+            )
+            if use_bf16_aa:
+                x_bf16_aa_shared = T.alloc_shared(
+                    (token_block, hidden_block), T.bfloat16
+                )
+            fn_shared = T.alloc_shared((num_stages, 32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            gram_frag = T.alloc_fragment((token_block, token_block), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(0):
+                T.clear(out_frag)
+                T.clear(gram_frag)
+
+            for pz in range(split_size // hidden_block):
+                stage = pz % num_stages
+                with T.ws(1):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[stage + num_stages],
+                        parity=((pz // num_stages) % num_stages) ^ 1,
+                    )
+                    T.copy(
+                        x[
+                            px * token_block : (px + 1) * token_block,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        x_bf16_shared[pz % num_stages, :, :],
+                        barrier=mbars[pz % num_stages],
+                    )
+                    T.copy(
+                        fn[
+                            0:32,
+                            k_base
+                            + pz * hidden_block : k_base
+                            + (pz + 1) * hidden_block,
+                        ],
+                        fn_shared[pz % num_stages, :, :],
+                        barrier=mbars[pz % num_stages],
+                        eviction_policy="evict_first",
+                    )
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages])
+
+                with T.ws(0):
+                    T.mbarrier_wait_parity(
+                        mbarrier=mbars[pz % num_stages],
+                        parity=(pz // num_stages) % num_stages,
+                    )
+                    for i, k in T.Parallel(token_block, hidden_block):
+                        if use_bf16_aa:
+                            x_bf16_aa_shared[i, k] = x_bf16_shared[
+                                pz % num_stages, i, k
+                            ]
+                        x_fp32_shared[pz % num_stages, i, k] = T.cast(
+                            x_bf16_shared[pz % num_stages, i, k], T.float32
+                        )
+                    if use_bf16_aa:
+                        T.gemm(
+                            x_bf16_aa_shared,
+                            x_bf16_aa_shared,
+                            gram_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                            wg_wait=-1,
+                        )
+                    else:
+                        T.gemm(
+                            x_fp32_shared[pz % num_stages, :, :],
+                            x_fp32_shared[pz % num_stages, :, :],
+                            gram_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                            wg_wait=-1,
+                        )
+                    T.gemm(
+                        x_fp32_shared[pz % num_stages, :, :],
+                        fn_shared[pz % num_stages, :, :],
+                        out_frag,
+                        clear_accum=False,
+                        transpose_B=True,
+                        wg_wait=-1,
+                    )
+                    T.wait_wgmma(0)
+                    T.mbarrier_arrive(mbarrier=mbars[pz % num_stages + num_stages])
+
+            with T.ws(0):
+                if use_direct_diag:
+                    for i, j in T.Parallel(token_block, token_block):
+                        t = px * token_block + i
+                        if i == j and t < num_tokens:
+                            sqrsum_partial[bz, t] = gram_frag[i, j]
+                else:
+                    sq_l = T.alloc_fragment((token_block,), T.float32)
+                    for i, j in T.Parallel(token_block, token_block):
+                        gram_frag[i, j] = T.if_then_else(i == j, gram_frag[i, j], 0.0)
+                    T.reduce_sum(gram_frag, sq_l, dim=1, clear=True)
+                    for i in T.Parallel(token_block):
+                        t = px * token_block + i
+                        if t < num_tokens:
+                            sqrsum_partial[bz, t] = sq_l[i]
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_tme_mma_sqsum_stage1",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_tme_mma_sqsum_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_tme_mma_sqsum_stage_0,
+        mhc_prenorm_splitk_tme_mma_sqsum_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_splitk_tme_2buf_bf16aa_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    token_block: int = 32,
+    hidden_block: int = 32,
+    threads: int = 256,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % hidden_block == 0
+    assert hc_hidden_size % split_k == 0
+    split_size = hc_hidden_size // split_k
+    assert split_size % hidden_block == 0
+    assert token_block == 32
+    assert hidden_block == 32
+
+    num_tokens = T.dynamic("num_tokens")
+    mbarrier_list = [128, 128, 128, 128]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_tme_2buf_bf16aa_stage0",
+        pass_configs=_mhc_tme_ws_pass_configs(tilelang),
+    )
+    def mhc_prenorm_splitk_tme_2buf_bf16aa_stage_0(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, token_block), split_k, threads=threads) as (
+            px,
+            bz,
+        ):
+            x_bf16_s0 = T.alloc_shared((token_block, hidden_block), T.bfloat16)
+            x_bf16_s1 = T.alloc_shared((token_block, hidden_block), T.bfloat16)
+            x_fp32_s0 = T.alloc_shared((token_block, hidden_block), T.float32)
+            x_fp32_s1 = T.alloc_shared((token_block, hidden_block), T.float32)
+            fn_s0 = T.alloc_shared((32, hidden_block), T.float32)
+            fn_s1 = T.alloc_shared((32, hidden_block), T.float32)
+            out_frag = T.alloc_fragment((token_block, 32), T.float32)
+            gram_frag = T.alloc_fragment((token_block, token_block), T.float32)
+            mbars = T.alloc_barrier(mbarrier_list)
+
+            k_base = bz * split_size
+
+            with T.ws(0):
+                T.clear(out_frag)
+                T.clear(gram_frag)
+
+            for pz in range(split_size // hidden_block):
+                if pz % 2 == 0:
+                    with T.ws(1):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[2],
+                            parity=((pz // 2) % 2) ^ 1,
+                        )
+                        T.copy(
+                            x[
+                                px * token_block : (px + 1) * token_block,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            x_bf16_s0,
+                            barrier=mbars[0],
+                        )
+                        T.copy(
+                            fn[
+                                0:32,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            fn_s0,
+                            barrier=mbars[0],
+                            eviction_policy="evict_first",
+                        )
+                        T.mbarrier_arrive(mbarrier=mbars[0])
+
+                    with T.ws(0):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[0],
+                            parity=(pz // 2) % 2,
+                        )
+                        for i, k in T.Parallel(token_block, hidden_block):
+                            x_fp32_s0[i, k] = T.cast(x_bf16_s0[i, k], T.float32)
+                        T.gemm(
+                            x_bf16_s0,
+                            x_bf16_s0,
+                            gram_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                            wg_wait=-1,
+                        )
+                        T.gemm(
+                            x_fp32_s0,
+                            fn_s0,
+                            out_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            wg_wait=-1,
+                        )
+                        T.wait_wgmma(0)
+                        T.mbarrier_arrive(mbarrier=mbars[2])
+                else:
+                    with T.ws(1):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[3],
+                            parity=((pz // 2) % 2) ^ 1,
+                        )
+                        T.copy(
+                            x[
+                                px * token_block : (px + 1) * token_block,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            x_bf16_s1,
+                            barrier=mbars[1],
+                        )
+                        T.copy(
+                            fn[
+                                0:32,
+                                k_base
+                                + pz * hidden_block : k_base
+                                + (pz + 1) * hidden_block,
+                            ],
+                            fn_s1,
+                            barrier=mbars[1],
+                            eviction_policy="evict_first",
+                        )
+                        T.mbarrier_arrive(mbarrier=mbars[1])
+
+                    with T.ws(0):
+                        T.mbarrier_wait_parity(
+                            mbarrier=mbars[1],
+                            parity=(pz // 2) % 2,
+                        )
+                        for i, k in T.Parallel(token_block, hidden_block):
+                            x_fp32_s1[i, k] = T.cast(x_bf16_s1[i, k], T.float32)
+                        T.gemm(
+                            x_bf16_s1,
+                            x_bf16_s1,
+                            gram_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                            wg_wait=-1,
+                        )
+                        T.gemm(
+                            x_fp32_s1,
+                            fn_s1,
+                            out_frag,
+                            clear_accum=False,
+                            transpose_B=True,
+                            wg_wait=-1,
+                        )
+                        T.wait_wgmma(0)
+                        T.mbarrier_arrive(mbarrier=mbars[3])
+
+            with T.ws(0):
+                for i, j in T.Parallel(token_block, token_block):
+                    t = px * token_block + i
+                    if i == j and t < num_tokens:
+                        sqrsum_partial[bz, t] = gram_frag[i, j]
+                for i, j in T.Parallel(token_block, 32):
+                    t = px * token_block + i
+                    if t < num_tokens and j < mhc_mult3:
+                        out_partial[bz, t, j] = out_frag[i, j]
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_splitk_tme_2buf_bf16aa_stage1",
+        pass_configs=_mhc_pass_configs(tilelang, "safe"),
+    )
+    def mhc_prenorm_splitk_tme_2buf_bf16aa_stage_1(
+        out_partial: T.Tensor[(split_k, num_tokens, 32), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+        out: T.Tensor[(num_tokens, mhc_mult3), T.float32],
+        sqrsum: T.Tensor[(num_tokens,), T.float32],
+    ):
+        warps_per_cta = 4
+        num_reduce = T.ceildiv(split_k, 32)
+        with T.Kernel(T.ceildiv(num_tokens, warps_per_cta), threads=128) as (px,):
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx % 32
+            t = px * warps_per_cta + warp
+            s = T.alloc_local((1,), T.float32)
+            acc = T.alloc_local((1,), T.float32)
+            s[0] = 0
+            acc[0] = 0
+
+            if t < num_tokens:
+                for r in T.serial(num_reduce):
+                    bz = r * 32 + lane
+                    s[0] += T.if_then_else(bz < split_k, sqrsum_partial[bz, t], 0.0)
+                sqrsum[t] = T.warp_reduce_sum(s[0])
+                if lane < mhc_mult3:
+                    for bz in T.serial(split_k):
+                        acc[0] += out_partial[bz, t, lane]
+                    out[t, lane] = acc[0]
+
+    return (
+        mhc_prenorm_splitk_tme_2buf_bf16aa_stage_0,
+        mhc_prenorm_splitk_tme_2buf_bf16aa_stage_1,
+    )
+
+
+@lru_cache(maxsize=None)
+def _tilelang_mhc_prenorm_m1_simt_splitk_kernel(
+    mhc_mult3: int,
+    hc_hidden_size: int,
+    split_k: int,
+    block_n: int = 4,
+    reduce_threads: int = 64,
+    tile_k: int = 4,
+):
+    import tilelang
+    import tilelang.language as T
+
+    assert mhc_mult3 <= 32
+    assert hc_hidden_size % split_k == 0
+    # block_n=1 currently miscompiles the 2-D thread allreduce pattern on MUSA.
+    assert block_n in (2, 4, 8)
+    assert reduce_threads in (32, 64, 128)
+    assert tile_k in (2, 4, 8)
+    split_size = hc_hidden_size // split_k
+    block_k = reduce_threads * tile_k
+    assert split_size % block_k == 0
+
+    num_tokens = T.dynamic("num_tokens")
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_mhc_prenorm_m1_simt_splitk",
+        pass_configs=_mhc_pass_configs(tilelang, "burst"),
+    )
+    def mhc_prenorm_m1_simt_splitk(
+        x: T.Tensor[(num_tokens, hc_hidden_size), T.bfloat16],
+        fn: T.Tensor[(mhc_mult3, hc_hidden_size), T.float32],
+        out_partial: T.Tensor[(split_k, num_tokens, mhc_mult3), T.float32],
+        sqrsum_partial: T.Tensor[(split_k, num_tokens), T.float32],
+    ):
+        with T.Kernel(
+            num_tokens, T.ceildiv(mhc_mult3, block_n), split_k,
+            threads=(block_n, reduce_threads),
+        ) as (pt, pn, ps):
+            tn = T.get_thread_binding(0)
+            tk = T.get_thread_binding(1)
+            n_idx = pn * block_n + tn
+            k_base = ps * split_size
+            acc = T.alloc_local((1,), T.float32)
+            sq_acc = T.alloc_local((1,), T.float32)
+            reduced = T.alloc_local((1,), T.float32)
+            sq_reduced = T.alloc_local((1,), T.float32)
+            x_local = T.alloc_local((tile_k,), T.bfloat16)
+            fn_local = T.alloc_local((tile_k,), T.float32)
+            acc[0] = 0.0
+            sq_acc[0] = 0.0
+
+            for bk in T.serial(split_size // block_k):
+                for kk in T.vectorized(tile_k):
+                    k_idx = k_base + bk * block_k + tk * tile_k + kk
+                    x_local[kk] = x[pt, k_idx]
+                    fn_local[kk] = T.if_then_else(
+                        n_idx < mhc_mult3, fn[n_idx, k_idx], 0.0
+                    )
+                for kk in T.serial(tile_k):
+                    xv = T.cast(x_local[kk], T.float32)
+                    acc[0] += xv * fn_local[kk]
+                    if pn == 0 and tn == 0:
+                        sq_acc[0] += xv * xv
+
+            with T.attr(
+                T.comm_reducer(lambda a, b: a + b, [T.cast(0, T.float32)]),
+                "reduce_scope",
+                T.reinterpret(T.uint64(0), dtype="handle"),
+            ):
+                T.evaluate(
+                    T.tvm_thread_allreduce(
+                        T.uint32(1),
+                        acc[0],
+                        True,
+                        reduced[0],
+                        tk,
+                        dtype="handle",
+                    )
+                )
+            if n_idx < mhc_mult3:
+                out_partial[ps, pt, n_idx] = reduced[0]
+
+            with T.attr(
+                T.comm_reducer(lambda a, b: a + b, [T.cast(0, T.float32)]),
+                "reduce_scope",
+                T.reinterpret(T.uint64(0), dtype="handle"),
+            ):
+                T.evaluate(
+                    T.tvm_thread_allreduce(
+                        T.uint32(1),
+                        sq_acc[0],
+                        True,
+                        sq_reduced[0],
+                        tk,
+                        dtype="handle",
+                    )
+                )
+            if pn == 0 and tn == 0:
+                sqrsum_partial[ps, pt] = sq_reduced[0]
+
+    return mhc_prenorm_m1_simt_splitk
 
 
 @lru_cache(maxsize=None)
@@ -705,7 +2359,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[stage])
 
@@ -720,7 +2374,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel(
                             sq_part4[i, j] += v * v
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,
@@ -836,7 +2490,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[fn_ready])
 
@@ -855,7 +2509,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_kernel(
                             sq_part4[i, j] += v * v
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,
@@ -961,7 +2615,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[stage])
 
@@ -980,7 +2634,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_kernel(
                     )
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,
@@ -1116,7 +2770,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_inline_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[stage])
 
@@ -1135,7 +2789,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_inline_kernel(
                     )
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,
@@ -1256,7 +2910,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_mma_sqsum_inline_kernel(
                             + pz * hidden_block : k_base
                             + (pz + 1) * hidden_block,
                         ],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                     )
                     T.mbarrier_arrive(mbarrier=mbars[fn_ready])
 
@@ -1279,7 +2933,7 @@ def _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_mma_sqsum_inline_kernel(
                     )
                     T.gemm(
                         x_shared[stage, :, :],
-                        fn_shared[stage, :, :],
+                        fn_shared[pz % num_stages, :, :],
                         out_frag,
                         clear_accum=False,
                         transpose_B=True,

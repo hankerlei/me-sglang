@@ -3,16 +3,17 @@ import math
 import torch
 
 from ..kernels.mhc_kernels import (
+    _tilelang_mhc_prenorm_m1_simt_splitk_kernel,
+    _tilelang_mhc_prenorm_splitk_deepgemm_like_kernel,
+    _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v0_kernel,
+    _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_kernel,
+    _tilelang_mhc_prenorm_splitk_tme_2buf_bf16aa_kernel,
+    _tilelang_mhc_prenorm_splitk_tme_mma_sqsum_kernel,
+    _tilelang_mhc_prenorm_splitk_fn_tme_castwg_kernel,
     _tilelang_mhc_prenorm_splitk_fn_tme_kernel,
-    _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_kernel,
-    _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_mma_sqsum_inline_kernel,
-    _tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel,
-    _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_inline_kernel,
-    _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_kernel,
-    _tilelang_mhc_prenorm_splitk_atomic_kernel,
+    _tilelang_mhc_prenorm_splitk_x_tme_cast_kernel,
     _tilelang_mhc_prenorm_splitk_barrierpipe_kernel,
     _tilelang_mhc_prenorm_splitk_kernel,
-    round_to_tf32,
 )
 from sglang.srt.environ import envs
 
@@ -26,6 +27,17 @@ _MHC_PRENORM_BACKENDS = {
     MHC_PRENORM_BACKEND_TILELANG,
     MHC_PRENORM_BACKEND_TORCH,
 }
+
+
+def _prefer_tilelang_prenorm_auto(
+    num_tokens: int, hc_hidden_size: int, return_partials: bool
+) -> bool:
+    # Decode MHC pre consumes deterministic split-K partials directly in
+    # pre_big_fuse. The H200-style TileLang path is faster than DeepGEMM for
+    # the measured small-batch target shape and avoids Python-side TF32 round.
+    return return_partials and hc_hidden_size == 16384 and num_tokens <= 64
+
+
 __all__ = [
     "MHC_PRENORM_BACKEND_AUTO",
     "MHC_PRENORM_BACKEND_DEEPGEMM",
@@ -35,6 +47,7 @@ __all__ = [
     "mhc_prenorm_gemm_sqrsum_tilelang",
     "mhc_prenorm_gemm_sqrsum_deepgemm",
     "mhc_prenorm_gemm_sqrsum_torch",
+    "select_mhc_prenorm_split_k",
 ]
 
 
@@ -59,6 +72,29 @@ def _get_mhc_prenorm_split_k(*, default: int) -> int:
     return split_k
 
 
+def select_mhc_prenorm_split_k(num_tokens: int, hc_hidden_size: int) -> int:
+    """Return the measured default split-K for DeepSeek V4 MHC PreNorm.
+
+    The target shape has K=16384 and N=24.  This selector is tuned for the
+    production MHC pre path, where pre_big_fuse also pays the split reduce cost.
+    """
+    if hc_hidden_size == 16384:
+        if num_tokens <= 64:
+            return 64
+        if num_tokens <= 128:
+            return 16
+        if num_tokens <= 256:
+            return 8
+        if num_tokens <= 1024:
+            return 32
+        if num_tokens <= 2048:
+            return 16
+        return 4
+
+    # Conservative fallback for non-target shapes.
+    return 16 if num_tokens <= 1024 else 8
+
+
 def mhc_prenorm_gemm_sqrsum_tilelang(
     residual_flat: torch.Tensor,
     fn: torch.Tensor,
@@ -66,9 +102,13 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
     split_k: int,
     impl: str | None = None,
     return_partials: bool = False,
+    fn_tf32_rounded: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert residual_flat.dtype == torch.bfloat16
     assert fn.dtype == torch.float32
+    # Backward-compatible benchmark flag. FP32 operands are lowered to TF32 by
+    # TileLang T.gemm; callers should pass raw FP32 weights.
+    del fn_tf32_rounded
 
     num_tokens = residual_flat.shape[0]
     hc_hidden_size = residual_flat.shape[-1]
@@ -80,37 +120,46 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
     if impl not in (
         "auto",
         "barrierpipe",
+        "deepgemm_like",
+        "deepgemm_ws_like_v0",
+        "deepgemm_ws_like_v0_ab",
+        "deepgemm_ws_like_v1_4squad_scalar",
         "fn_tme",
         "fn_tme_partial",
-        "fn_tme_atomic",
-        "fn_tme_atomic_castwg",
-        "fn_tme_atomic_castwg_mma_sqsum_inline",
-        "fn_tme_atomic_fastload",
-        "fn_tme_atomic_autotuned",
-        "fn_tme_atomic_mma_sqsum",
-        "fn_tme_atomic_mma_sqsum_inline",
-        "atomic",
+        "fn_tme_castwg_partial",
+        "h200_splitk",
+        "h200_splitk_bk64",
+        "h200_splitk_bk128",
+        "h200_splitk_x_tme_bk64",
+        "h200_splitk_x_tme_bk128",
+        "m1_simt_splitk",
         "scalar",
+        "tme_bf16aa_sqsum",
+        "tme_diag_sqsum",
+        "tme_mma_sqsum",
+        "tme_2buf_bf16aa_sqsum",
     ):
         raise ValueError(
             "SGLANG_OPT_MHC_PRENORM_TILELANG_IMPL must be one of "
-            f"'auto', 'barrierpipe', 'fn_tme', 'fn_tme_partial', "
-            f"'fn_tme_atomic', "
-            f"'fn_tme_atomic_castwg', "
-            f"'fn_tme_atomic_castwg_mma_sqsum_inline', "
-            f"'fn_tme_atomic_fastload', "
-            f"'fn_tme_atomic_autotuned', "
-            f"'fn_tme_atomic_mma_sqsum', 'fn_tme_atomic_mma_sqsum_inline', "
-            f"'atomic', or 'scalar', got {impl!r}"
+            f"'auto', 'barrierpipe', 'deepgemm_like', "
+            f"'deepgemm_ws_like_v0', 'deepgemm_ws_like_v0_ab', "
+            f"'deepgemm_ws_like_v1_4squad_scalar', 'fn_tme', "
+            f"'fn_tme_partial', 'fn_tme_castwg_partial', 'h200_splitk', "
+            f"'h200_splitk_bk64', 'h200_splitk_bk128', "
+            f"'h200_splitk_x_tme_bk64', 'h200_splitk_x_tme_bk128', "
+            f"'m1_simt_splitk', 'scalar', 'tme_bf16aa_sqsum', "
+            f"'tme_diag_sqsum', 'tme_mma_sqsum', or "
+            f"'tme_2buf_bf16aa_sqsum', "
+            f"got {impl!r}"
         )
-    if (
-        impl == "fn_tme_atomic_autotuned"
-        and envs.SGLANG_OPT_MHC_PRENORM_SPLIT_K.get() == 0
-        and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM_SPLIT_K.get() == 0
-        and hc_hidden_size == 16384
-    ):
-        split_k = 16 if num_tokens <= 32 else split_k
-        split_k = 32 if num_tokens >= 2048 else split_k
+
+    # TileLang auto uses the H200-style contract for MHC pre: stage0 writes
+    # deterministic split-K partials and pre_big_fuse consumes them directly.
+    # Top-level production auto only selects this path for measured decode
+    # shapes and falls back to DeepGEMM if TileLang is unavailable.
+    if impl == "auto":
+        impl = "h200_splitk_x_tme_bk128" if return_partials else "deepgemm_ws_like_v0"
+
     if hc_hidden_size % split_k != 0:
         raise ValueError(
             f"TileLang MHC prenorm requires K divisible by split_k, "
@@ -136,33 +185,20 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
     tilelang_token_block = envs.SGLANG_OPT_MHC_PRENORM_TILELANG_TOKEN_BLOCK.get()
     if tilelang_token_block <= 0:
         tilelang_token_block = (
-            16
+            64
             if impl
             in (
-                "fn_tme_atomic_mma_sqsum",
-                "fn_tme_atomic_mma_sqsum_inline",
-                "fn_tme_atomic_castwg_mma_sqsum_inline",
+                "deepgemm_like",
+                "deepgemm_ws_like_v0",
+                "deepgemm_ws_like_v0_ab",
+                "deepgemm_ws_like_v1_4squad_scalar",
             )
-            and num_tokens <= 16
             else 32
         )
     if tilelang_token_block not in (16, 32, 64):
         raise ValueError(
             "SGLANG_OPT_MHC_PRENORM_TILELANG_TOKEN_BLOCK must be one of "
             f"0, 16, 32, or 64, got {tilelang_token_block}"
-        )
-    if (
-        impl
-        in (
-            "fn_tme_atomic_mma_sqsum",
-            "fn_tme_atomic_mma_sqsum_inline",
-            "fn_tme_atomic_castwg_mma_sqsum_inline",
-        )
-        and tilelang_token_block == 64
-    ):
-        raise ValueError(
-            f"{impl} supports token_block 16 or 32; "
-            "set SGLANG_OPT_MHC_PRENORM_TILELANG_TOKEN_BLOCK to 0, 16, or 32"
         )
 
     def _run_stage_reduce(
@@ -171,13 +207,8 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
         hidden_block_value: int,
         num_stages_value: int | None = None,
         partial_width: int = 32,
+        factory_kwargs: dict[str, object] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        d_out = torch.empty(
-            num_tokens, mhc_mult3, dtype=torch.float32, device=residual_flat.device
-        )
-        s_out = torch.empty(
-            num_tokens, dtype=torch.float32, device=residual_flat.device
-        )
         d_part = torch.empty(
             split_k,
             num_tokens,
@@ -191,6 +222,8 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
         kwargs = {}
         if num_stages_value is not None:
             kwargs["num_stages"] = num_stages_value
+        if factory_kwargs is not None:
+            kwargs.update(factory_kwargs)
         kernel_0, kernel_1 = factory(
             mhc_mult3,
             hc_hidden_size,
@@ -199,91 +232,147 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
             hidden_block=hidden_block_value,
             **kwargs,
         )
-        kernel_0(residual_flat, round_to_tf32(fn).contiguous(), d_part, s_part)
+        if not fn.is_contiguous():
+            raise ValueError("TileLang MHC prenorm requires contiguous HC weights")
+        # Do not pre-round HC weights in Python. TileLang's MUSA T.gemm lowering
+        # selects TF32 MMA input operands for FP32 A/B, matching DeepGEMM's
+        # tfloat32 operand contract without an extra device-side round kernel.
+        kernel_0(residual_flat, fn, d_part, s_part)
         if return_partials:
             if partial_width != mhc_mult3:
                 return d_part[:, :, :mhc_mult3].contiguous(), s_part
             return d_part, s_part
+        d_out = torch.empty(
+            num_tokens, mhc_mult3, dtype=torch.float32, device=residual_flat.device
+        )
+        s_out = torch.empty(
+            num_tokens, dtype=torch.float32, device=residual_flat.device
+        )
         kernel_1(d_part, s_part, d_out, s_out)
         return d_out, s_out
 
-    def _run_direct_atomic(
-        factory, *, fastload: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        d_out = torch.empty(
-            num_tokens, mhc_mult3, dtype=torch.float32, device=residual_flat.device
+    def _run_m1_simt_splitk() -> tuple[torch.Tensor, torch.Tensor]:
+        if num_tokens <= 0:
+            raise ValueError("m1_simt_splitk requires num_tokens > 0")
+        d_part = torch.empty(
+            split_k,
+            num_tokens,
+            mhc_mult3,
+            dtype=torch.float32,
+            device=residual_flat.device,
         )
-        s_out = torch.empty(
-            num_tokens, dtype=torch.float32, device=residual_flat.device
+        s_part = torch.empty(
+            split_k, num_tokens, dtype=torch.float32, device=residual_flat.device
         )
-        # Atomic split-K accumulates directly into final outputs, so the
-        # destination must be initialized before the kernel launch.
-        d_out.zero_()
-        s_out.zero_()
-        kwargs = {}
-        if factory is _tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel:
-            kwargs["no_tail"] = fastload and (num_tokens % tilelang_token_block) == 0
-        kernel = factory(
+        if split_k <= 8:
+            block_n, reduce_threads, tile_k = 8, 64, 4
+        elif split_k == 16:
+            block_n, reduce_threads, tile_k = 8, 64, 8
+        else:
+            block_n, reduce_threads, tile_k = 2, 64, 2
+        kernel = _tilelang_mhc_prenorm_m1_simt_splitk_kernel(
             mhc_mult3,
             hc_hidden_size,
             split_k=split_k,
-            token_block=tilelang_token_block,
-            hidden_block=32,
-            num_stages=tilelang_stages,
-            **kwargs,
+            block_n=block_n,
+            reduce_threads=reduce_threads,
+            tile_k=tile_k,
         )
-        kernel(residual_flat, round_to_tf32(fn).contiguous(), d_out, s_out)
-        return d_out, s_out
+        # The M=1 SIMT path uses scalar FMA rather than TF32 MMA; avoid a
+        # per-token device-side TF32 rounding pass on the static HC weights.
+        kernel(residual_flat, fn, d_part, s_part)
+        if return_partials:
+            return d_part, s_part
+        return d_part.sum(dim=0), s_part.sum(dim=0)
 
-    def _run_direct_atomic_mma_sqsum(factory) -> tuple[torch.Tensor, torch.Tensor]:
-        d_out = torch.empty(
-            num_tokens, mhc_mult3, dtype=torch.float32, device=residual_flat.device
-        )
-        s_out = torch.empty(
-            num_tokens, dtype=torch.float32, device=residual_flat.device
-        )
-        gram_part = torch.empty(
-            split_k, num_tokens, 32, dtype=torch.float32, device=residual_flat.device
-        )
-        d_out.zero_()
-        kernel_0, kernel_1 = factory(
-            mhc_mult3,
-            hc_hidden_size,
-            split_k=split_k,
-            token_block=tilelang_token_block,
-            hidden_block=32,
-            num_stages=tilelang_stages,
-            no_tail=(num_tokens % tilelang_token_block) == 0,
-        )
-        kernel_0(residual_flat, round_to_tf32(fn).contiguous(), d_out, gram_part)
-        kernel_1(gram_part, s_out)
-        return d_out, s_out
+    if impl == "m1_simt_splitk":
+        return _run_m1_simt_splitk()
 
-    def _run_direct_atomic_mma_sqsum_inline(
-        factory,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        d_out = torch.empty(
-            num_tokens, mhc_mult3, dtype=torch.float32, device=residual_flat.device
+    if impl == "deepgemm_like":
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_deepgemm_like_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
         )
-        s_out = torch.empty(
-            num_tokens, dtype=torch.float32, device=residual_flat.device
-        )
-        d_out.zero_()
-        s_out.zero_()
-        kernel = factory(
-            mhc_mult3,
-            hc_hidden_size,
-            split_k=split_k,
-            token_block=tilelang_token_block,
-            hidden_block=32,
-            num_stages=tilelang_stages,
-            no_tail=(num_tokens % tilelang_token_block) == 0,
-        )
-        kernel(residual_flat, round_to_tf32(fn).contiguous(), d_out, s_out)
-        return d_out, s_out
 
-    if impl == "atomic":
-        return _run_direct_atomic(_tilelang_mhc_prenorm_splitk_atomic_kernel)
+    if impl == "deepgemm_ws_like_v0":
+        if tilelang_token_block not in (32, 64):
+            raise ValueError(
+                "deepgemm_ws_like_v0 currently requires token_block=32 or 64"
+            )
+        if tilelang_stages != 2:
+            raise ValueError("deepgemm_ws_like_v0 currently requires stages=2")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v0_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+        )
+
+    if impl == "deepgemm_ws_like_v0_ab":
+        if tilelang_token_block not in (32, 64):
+            raise ValueError(
+                "deepgemm_ws_like_v0_ab currently requires token_block=32 or 64"
+            )
+        if tilelang_stages != 2:
+            raise ValueError("deepgemm_ws_like_v0_ab currently requires stages=2")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v0_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+            factory_kwargs={"split_pipelines": True},
+        )
+
+    if impl == "deepgemm_ws_like_v1_4squad_scalar":
+        if tilelang_token_block != 64:
+            raise ValueError(
+                "deepgemm_ws_like_v1_4squad_scalar currently requires token_block=64"
+            )
+        if tilelang_stages != 2:
+            raise ValueError(
+                "deepgemm_ws_like_v1_4squad_scalar currently requires stages=2"
+            )
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_deepgemm_ws_like_v1_4squad_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+        )
+
+    if impl == "tme_mma_sqsum":
+        if tilelang_token_block != 32:
+            raise ValueError("tme_mma_sqsum currently requires token_block=32")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_tme_mma_sqsum_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+        )
+
+    if impl == "tme_bf16aa_sqsum":
+        if tilelang_token_block != 32:
+            raise ValueError("tme_bf16aa_sqsum currently requires token_block=32")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_tme_mma_sqsum_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+            factory_kwargs={"use_bf16_aa": True},
+        )
+
+    if impl == "tme_2buf_bf16aa_sqsum":
+        if tilelang_token_block != 32:
+            raise ValueError("tme_2buf_bf16aa_sqsum currently requires token_block=32")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_tme_2buf_bf16aa_kernel,
+            hidden_block_value=32,
+        )
+
+    if impl == "tme_diag_sqsum":
+        if tilelang_token_block != 32:
+            raise ValueError("tme_diag_sqsum currently requires token_block=32")
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_tme_mma_sqsum_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+            factory_kwargs={"use_direct_diag": True},
+        )
 
     if impl in ("fn_tme", "fn_tme_partial"):
         return _run_stage_reduce(
@@ -293,41 +382,60 @@ def mhc_prenorm_gemm_sqrsum_tilelang(
             partial_width=mhc_mult3,
         )
 
-    if impl == "fn_tme_atomic":
-        return _run_direct_atomic(_tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel)
-
-    if impl == "fn_tme_atomic_castwg":
-        return _run_direct_atomic(
-            _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_kernel
+    if impl == "fn_tme_castwg_partial":
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_fn_tme_castwg_kernel,
+            hidden_block_value=32,
+            num_stages_value=tilelang_stages,
+            partial_width=mhc_mult3,
         )
 
-    if impl == "fn_tme_atomic_castwg_mma_sqsum_inline":
-        return _run_direct_atomic_mma_sqsum_inline(
-            _tilelang_mhc_prenorm_splitk_fn_tme_atomic_castwg_mma_sqsum_inline_kernel
+    if impl in ("h200_splitk", "h200_splitk_bk64", "h200_splitk_bk128"):
+        if tilelang_token_block != 32:
+            raise ValueError(f"{impl} currently requires token_block=32")
+        if tilelang_stages != 2:
+            raise ValueError(f"{impl} currently requires stages=2")
+        hidden_block_value = (
+            128
+            if impl == "h200_splitk_bk128"
+            else 64
+            if impl == "h200_splitk_bk64"
+            else 32
+        )
+        if split_size % hidden_block_value != 0:
+            raise ValueError(
+                f"{impl} requires split_size divisible by {hidden_block_value}, "
+                f"got split_size={split_size}"
+            )
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_fn_tme_castwg_kernel,
+            hidden_block_value=hidden_block_value,
+            num_stages_value=tilelang_stages,
+            partial_width=mhc_mult3,
         )
 
-    if impl == "fn_tme_atomic_fastload":
-        return _run_direct_atomic(
-            _tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel, fastload=True
-        )
-
-    if impl == "fn_tme_atomic_autotuned":
-        return _run_direct_atomic(_tilelang_mhc_prenorm_splitk_fn_tme_atomic_kernel)
-
-    if impl == "fn_tme_atomic_mma_sqsum":
-        return _run_direct_atomic_mma_sqsum(
-            _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_kernel
-        )
-
-    if impl == "fn_tme_atomic_mma_sqsum_inline":
-        return _run_direct_atomic_mma_sqsum_inline(
-            _tilelang_mhc_prenorm_splitk_fn_tme_atomic_mma_sqsum_inline_kernel
+    if impl in ("h200_splitk_x_tme_bk64", "h200_splitk_x_tme_bk128"):
+        if tilelang_token_block != 32:
+            raise ValueError(f"{impl} currently requires token_block=32")
+        if tilelang_stages != 2:
+            raise ValueError(f"{impl} currently requires stages=2")
+        hidden_block_value = 128 if impl == "h200_splitk_x_tme_bk128" else 64
+        if split_size % hidden_block_value != 0:
+            raise ValueError(
+                f"{impl} requires split_size divisible by {hidden_block_value}, "
+                f"got split_size={split_size}"
+            )
+        return _run_stage_reduce(
+            _tilelang_mhc_prenorm_splitk_x_tme_cast_kernel,
+            hidden_block_value=hidden_block_value,
+            num_stages_value=tilelang_stages,
+            partial_width=mhc_mult3,
         )
 
     if impl in ("auto", "barrierpipe"):
         if return_partials:
             return _run_stage_reduce(
-                _tilelang_mhc_prenorm_splitk_fn_tme_kernel,
+                _tilelang_mhc_prenorm_splitk_fn_tme_castwg_kernel,
                 hidden_block_value=32,
                 num_stages_value=tilelang_stages,
                 partial_width=mhc_mult3,
@@ -433,9 +541,18 @@ def mhc_prenorm_gemm_sqrsum(
             return d_out, s_out, used_backend
         return d_out, s_out
 
-    if backend in (MHC_PRENORM_BACKEND_AUTO, MHC_PRENORM_BACKEND_TILELANG):
+    num_tokens = residual_flat.shape[0]
+    hc_hidden_size = residual_flat.view(num_tokens, -1).shape[1]
+
+    if backend == MHC_PRENORM_BACKEND_AUTO and _prefer_tilelang_prenorm_auto(
+        num_tokens, hc_hidden_size, return_partials
+    ):
         tilelang_split_k = (
-            split_k if split_k is not None else _get_mhc_prenorm_split_k(default=8)
+            split_k
+            if split_k is not None
+            else _get_mhc_prenorm_split_k(
+                default=select_mhc_prenorm_split_k(num_tokens, hc_hidden_size)
+            )
         )
         try:
             d_out, s_out = mhc_prenorm_gemm_sqrsum_tilelang(
@@ -446,13 +563,15 @@ def mhc_prenorm_gemm_sqrsum(
             )
             return _finish(d_out, s_out, MHC_PRENORM_BACKEND_TILELANG)
         except Exception as exc:
-            if backend == MHC_PRENORM_BACKEND_TILELANG:
-                raise
             errors.append(f"tilelang: {type(exc).__name__}: {exc}")
 
     if backend in (MHC_PRENORM_BACKEND_AUTO, MHC_PRENORM_BACKEND_DEEPGEMM):
         deepgemm_split_k = (
-            split_k if split_k is not None else _get_mhc_prenorm_split_k(default=0)
+            split_k
+            if split_k is not None
+            else _get_mhc_prenorm_split_k(
+                default=select_mhc_prenorm_split_k(num_tokens, hc_hidden_size)
+            )
         )
         try:
             d_out, s_out = mhc_prenorm_gemm_sqrsum_deepgemm(
@@ -466,6 +585,27 @@ def mhc_prenorm_gemm_sqrsum(
             if backend == MHC_PRENORM_BACKEND_DEEPGEMM:
                 raise
             errors.append(f"deepgemm: {type(exc).__name__}: {exc}")
+
+    if backend in (MHC_PRENORM_BACKEND_AUTO, MHC_PRENORM_BACKEND_TILELANG):
+        tilelang_split_k = (
+            split_k
+            if split_k is not None
+            else _get_mhc_prenorm_split_k(
+                default=select_mhc_prenorm_split_k(num_tokens, hc_hidden_size)
+            )
+        )
+        try:
+            d_out, s_out = mhc_prenorm_gemm_sqrsum_tilelang(
+                residual_flat,
+                fn,
+                split_k=tilelang_split_k,
+                return_partials=return_partials,
+            )
+            return _finish(d_out, s_out, MHC_PRENORM_BACKEND_TILELANG)
+        except Exception as exc:
+            if backend == MHC_PRENORM_BACKEND_TILELANG:
+                raise
+            errors.append(f"tilelang: {type(exc).__name__}: {exc}")
 
     if backend in (MHC_PRENORM_BACKEND_AUTO, MHC_PRENORM_BACKEND_TORCH):
         d_out, s_out = mhc_prenorm_gemm_sqrsum_torch(residual_flat, fn)
