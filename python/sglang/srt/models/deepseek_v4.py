@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os as _os
 from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Set, Tuple
 
 import torch
@@ -75,6 +76,113 @@ from sglang.srt.utils.hf_transformers_utils import get_rope_config
 logger = logging.getLogger(__name__)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
+_RMSNORM_DEBUG_CALL_ID = 0
+
+
+def _env_flag(name: str) -> bool:
+    return _os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_csv(name: str) -> tuple[str, ...]:
+    value = _os.environ.get(name, "").strip()
+    if not value:
+        return ()
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def _maybe_tilelang_rmsnorm(
+    x: torch.Tensor,
+    norm: RMSNorm,
+    tag: str = "unknown",
+) -> torch.Tensor:
+    global _RMSNORM_DEBUG_CALL_ID
+    if not envs.SGLANG_OPT_USE_TILELANG_RMSNORM.get():
+        return norm(x)
+    if x.device.type != "musa":
+        return norm(x)
+    if tag.endswith(".q_norm") and not _env_flag("SGLANG_DSV4_RMSNORM_ENABLE_DECODE_Q"):
+        return norm(x)
+    if tag == "model.final_norm" and not _env_flag("SGLANG_DSV4_RMSNORM_ENABLE_FINAL"):
+        return norm(x)
+    allow_tags = _env_csv("SGLANG_DSV4_RMSNORM_ONLY_TAGS")
+    skip_tags = _env_csv("SGLANG_DSV4_RMSNORM_SKIP_TAGS")
+    if allow_tags and not any(item in tag for item in allow_tags):
+        return norm(x)
+    if skip_tags and any(item in tag for item in skip_tags):
+        return norm(x)
+
+    from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+        weighted_rmsnorm_musa,
+    )
+
+    compare = _env_flag("SGLANG_DSV4_RMSNORM_COMPARE")
+    dump_dir = _os.environ.get("SGLANG_DSV4_RMSNORM_DUMP_DIR", "").strip()
+    dump_tags = _env_csv("SGLANG_DSV4_RMSNORM_DUMP_TAGS")
+    should_dump = bool(dump_dir) and (not dump_tags or any(item in tag for item in dump_tags))
+    dump_ref = should_dump and _env_flag("SGLANG_DSV4_RMSNORM_DUMP_REF")
+    ref = norm(x) if (compare or dump_ref) else None
+    out = weighted_rmsnorm_musa(x, norm.weight, norm.variance_epsilon, tag=tag)
+    if _env_flag("SGLANG_DSV4_RMSNORM_SYNC"):
+        torch.cuda.current_stream().synchronize()
+
+    if compare:
+        call_id = _RMSNORM_DEBUG_CALL_ID
+        _RMSNORM_DEBUG_CALL_ID += 1
+        ref_f = ref.float()
+        out_f = out.float()
+        diff = (ref_f - out_f).abs()
+        finite = bool(torch.isfinite(out_f).all().item())
+        nan_count = int(torch.isnan(out_f).sum().item())
+        logger.warning(
+            "RMSNORM_COMPARE call=%d tag=%s shape=%s in_stride=%s in_offset=%d "
+            "out_stride=%s ref_stride=%s dtype=%s weight_dtype=%s finite=%s "
+            "nan_count=%d max_abs=%.8g mean_abs=%.8g ref_norm=%.8g out_norm=%.8g",
+            call_id,
+            tag,
+            tuple(x.shape),
+            tuple(x.stride()),
+            x.storage_offset(),
+            tuple(out.stride()),
+            tuple(ref.stride()),
+            x.dtype,
+            norm.weight.dtype,
+            finite,
+            nan_count,
+            float(diff.nan_to_num().max().item()),
+            float(diff.nan_to_num().mean().item()),
+            float(ref_f.nan_to_num().norm().item()),
+            float(out_f.nan_to_num().norm().item()),
+        )
+    if should_dump:
+        import torch.distributed as _dist
+
+        rank = _dist.get_rank() if _dist.is_available() and _dist.is_initialized() else 0
+        dump_rank = int(_os.environ.get("SGLANG_DSV4_RMSNORM_DUMP_RANK", "0"))
+        if dump_rank < 0 or rank == dump_rank:
+            call_id = _RMSNORM_DEBUG_CALL_ID
+            if not compare:
+                _RMSNORM_DEBUG_CALL_ID += 1
+            safe_tag = tag.replace(".", "_").replace("/", "_")
+            _os.makedirs(dump_dir, exist_ok=True)
+            dump_path = _os.path.join(dump_dir, f"rmsnorm_rank{rank}_call{call_id:04d}_{safe_tag}.pt")
+            torch.save(
+                {
+                    "tag": tag,
+                    "call_id": call_id,
+                    "rank": rank,
+                    "x": x.detach().cpu(),
+                    "weight": norm.weight.detach().cpu(),
+                    "eps": float(norm.variance_epsilon),
+                    "ref": ref.detach().cpu() if ref is not None else None,
+                    "out": out.detach().cpu(),
+                    "x_stride": tuple(x.stride()),
+                    "x_storage_offset": int(x.storage_offset()),
+                    "out_stride": tuple(out.stride()),
+                },
+                dump_path,
+            )
+            logger.warning("RMSNORM_DUMP tag=%s path=%s", tag, dump_path)
+    return out
 
 
 if TYPE_CHECKING:
@@ -327,7 +435,7 @@ class MQALayer(nn.Module):
             q = qkv_a[..., : self.q_lora_rank]
         else:
             q, _ = self.wq_a(x)
-        q = self.q_norm(q)
+        q = _maybe_tilelang_rmsnorm(q, self.q_norm, f"layer{self.layer_id}.q_norm")
         q_lora = q
         return q_lora
 
@@ -363,7 +471,7 @@ class MQALayer(nn.Module):
             kv = qkv_a[..., self.q_lora_rank :]
         else:
             kv, _ = self.wkv(x)
-        kv = self.kv_norm(kv)
+        kv = _maybe_tilelang_rmsnorm(kv, self.kv_norm, f"layer{self.layer_id}.kv_norm")
         if positions is not None:
             fused_rope(
                 kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
@@ -459,7 +567,7 @@ class MQALayer(nn.Module):
         else:
             kv, _ = self.wkv(x)
             q, _ = self.wq_a(x)
-        q = self.q_norm(q)
+        q = _maybe_tilelang_rmsnorm(q, self.q_norm, f"layer{self.layer_id}.q_norm_prepare")
         q_lora = q
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
@@ -468,7 +576,7 @@ class MQALayer(nn.Module):
         else:
             q = rms_normalize_triton(q, self.eps)
 
-        kv = self.kv_norm(kv)
+        kv = _maybe_tilelang_rmsnorm(kv, self.kv_norm, f"layer{self.layer_id}.kv_norm_prepare")
 
         fused_rope(
             q[..., -self.qk_rope_head_dim :],
@@ -785,7 +893,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm=self.input_layernorm,
         )
         if not norm_fused:
-            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states = _maybe_tilelang_rmsnorm(
+                hidden_states,
+                self.input_layernorm,
+                f"layer{self.layer_id}.input_layernorm",
+            )
 
         hidden_states = self.self_attn(
             x=hidden_states,
@@ -803,7 +915,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm=self.post_attention_layernorm,
         )
         if not norm_fused:
-            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = _maybe_tilelang_rmsnorm(
+                hidden_states,
+                self.post_attention_layernorm,
+                f"layer{self.layer_id}.post_attention_layernorm",
+            )
 
         _use_cp = self.nsa_enable_prefill_cp and nsa_use_prefill_cp(forward_batch)
         _use_tp_moe_gather = (
@@ -999,7 +1115,9 @@ class DeepseekV4Model(nn.Module):
         hidden_states = self.hc_head(
             hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
         )
-        hidden_states = self.norm(hidden_states)
+        hidden_states = _maybe_tilelang_rmsnorm(
+            hidden_states, self.norm, "model.final_norm"
+        )
 
         return hidden_states, pre_hc_head
 

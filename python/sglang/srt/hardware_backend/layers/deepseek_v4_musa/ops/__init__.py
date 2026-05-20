@@ -1,30 +1,68 @@
-"""DeepSeekV4 MUSA operator wrappers used by the local DSV4 port."""
+"""DeepSeekV4 MUSA operator wrappers and dispatch logic."""
 
-from .cache_ops import fused_store_cache_musa
-
-from .swiglu_quant_ops import (
-    silu_and_mul_clamp_musa,
-    silu_and_mul_contig_post_quant_musa,
-    silu_and_mul_masked_post_quant_musa,
-    silu_and_mul_musa,
+from .. import kernels as _musa_kernels
+from ..kernels import *  # noqa: F403,F401
+from . import (
+    cache_ops,
+    compress_ops,
+    hc_head_ops,
+    hisparse_ops,
+    mhc_ops,
+    mhc_prenorm_ops,
+    norm_rope_ops,
+    routing_ops,
+    swiglu_quant_ops,
 )
-from .hc_head_ops import (
-    HcHeadTileLangConfig,
-    hc_head_linear_tilelang,
-    hc_head_tilelang,
-    try_hc_head_linear_tilelang,
-    try_hc_head_tilelang,
-)
-from .mhc_ops import mhc_post, mhc_pre_big_fuse
-from .mhc_prenorm_ops import (
-    MHC_PRENORM_BACKEND_AUTO,
-    MHC_PRENORM_BACKEND_DEEPGEMM,
-    MHC_PRENORM_BACKEND_TILELANG,
-    MHC_PRENORM_BACKEND_TORCH,
-    mhc_prenorm_gemm_sqrsum,
-    mhc_prenorm_gemm_sqrsum_deepgemm,
-    mhc_prenorm_gemm_sqrsum_tilelang,
-    mhc_prenorm_gemm_sqrsum_torch,
+from .ops_common import (
+    _debug_musa_allow_torch_fallback,
+    _debug_musa_torch_fallback,
+    _has_musa_tensor,
+    _is_musa_tensor,
+    _musa_graph_capture_enabled,
+    dsv4_prefill_dump,
 )
 
-__all__ = [name for name in globals() if not name.startswith("_")]
+# Kept for the legacy deepseek_v4_musa_ops facade and tests that monkeypatch
+# importlib on the facade; _sync_patch_to_domain forwards updates to domains.
+importlib = swiglu_quant_ops.importlib
+
+_DOMAIN_MODULES = [
+    routing_ops,
+    swiglu_quant_ops,
+    norm_rope_ops,
+    cache_ops,
+    compress_ops,
+    hisparse_ops,
+    hc_head_ops,
+    mhc_ops,
+    mhc_prenorm_ops,
+]
+
+for _module in _DOMAIN_MODULES:
+    for _name in getattr(_module, "__all__", []):
+        globals()[_name] = getattr(_module, _name)
+
+
+def _sync_patch_to_domain(name: str, value) -> None:
+    for module in _DOMAIN_MODULES:
+        if hasattr(module, name):
+            setattr(module, name, value)
+
+
+__all__ = sorted(
+    {
+        "_musa_kernels",
+        "_debug_musa_allow_torch_fallback",
+        "_debug_musa_torch_fallback",
+        "_is_musa_tensor",
+        "_has_musa_tensor",
+        "_musa_graph_capture_enabled",
+        "dsv4_prefill_dump",
+        *_musa_kernels.__all__,
+        *(
+            name
+            for module in _DOMAIN_MODULES
+            for name in getattr(module, "__all__", [])
+        ),
+    }
+)

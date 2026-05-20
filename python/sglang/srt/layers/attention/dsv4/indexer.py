@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
@@ -20,6 +21,7 @@ from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
 from sglang.srt.layers.attention.nsa.nsa_indexer import rotate_activation
 from sglang.srt.layers.attention.nsa.triton_kernel import act_quant
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import add_prefix, is_hip
 
@@ -526,6 +528,26 @@ class C4Indexer(nn.Module):
     def compute_q(self, q_lora: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
+        use_fused_rope_hadamard = (
+            os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and q.device.type == "musa"
+            and self.head_dim == 128
+            and self.rope_head_dim == 64
+        )
+        if use_fused_rope_hadamard:
+            from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.norm_rope_ops import (
+                _try_tilelang_rope_hadamard_inplace_musa,
+            )
+
+            ok, reason = _try_tilelang_rope_hadamard_inplace_musa(q, self.freqs_cis, positions)
+            if ok:
+                return q
+            if get_is_capture_mode():
+                raise NotImplementedError(
+                    "DeepSeekV4 MUSA fused C4 indexer RoPE+Hadamard missed during graph capture; "
+                    f"fallback is not graph-safe. Reason: {reason}"
+                )
         fused_rope(
             q[..., -self.rope_head_dim :],
             None,

@@ -1,0 +1,662 @@
+from __future__ import annotations
+
+import types
+
+import pytest
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
+from sglang.srt.layers.quantization import fp8_kernel
+
+from ..utils import (
+    MUSA_OPS,
+    assert_sm90_aligned_scale_contract,
+    get_musa_device,
+    reference_grouped_fp8_quant,
+    reference_swiglu,
+)
+
+silu_and_mul_contig_post_quant_musa = MUSA_OPS.silu_and_mul_contig_post_quant_musa
+silu_and_mul_masked_post_quant_musa = MUSA_OPS.silu_and_mul_masked_post_quant_musa
+
+
+def _require_tilekernels_swiglu() -> torch.device:
+    device = get_musa_device()
+    input = torch.zeros((1, 256), device=device, dtype=torch.bfloat16)
+    output = torch.empty((1, 128), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((1, 1), device=device, dtype=torch.float32)
+    if not MUSA_OPS._try_tile_swiglu_per_token_cast_musa(input, output, output_scale, 128, None):
+        pytest.skip("tile_kernels.quant swiglu runtime path unavailable")
+    return device
+
+
+def _require_tilekernels_fp8_quant() -> torch.device:
+    device = get_musa_device()
+    x = torch.zeros((512, 128), device=device, dtype=torch.bfloat16)
+    if (
+        fp8_kernel._try_tilekernels_per_token_cast_musa(
+            x,
+            128,
+            column_major_scales=False,
+            scale_tma_aligned=False,
+            scale_ue8m0=False,
+            fuse_silu_and_mul=False,
+            masked_m=None,
+        )
+        is None
+    ):
+        pytest.skip("tile_kernels.quant per_token_cast runtime path unavailable")
+    return device
+
+
+def test_tilekernels_per_token_fp8_quant_respects_row_threshold() -> None:
+    device = _require_tilekernels_fp8_quant()
+    small_x = torch.randn((16, 4096), device=device, dtype=torch.bfloat16)
+    large_x = torch.randn((512, 4096), device=device, dtype=torch.bfloat16)
+
+    assert (
+        fp8_kernel._try_tilekernels_per_token_cast_musa(
+            small_x,
+            128,
+            column_major_scales=False,
+            scale_tma_aligned=False,
+            scale_ue8m0=False,
+            fuse_silu_and_mul=False,
+            masked_m=None,
+        )
+        is None
+    )
+
+    assert (
+        fp8_kernel._try_tilekernels_per_token_cast_musa(
+            large_x,
+            128,
+            column_major_scales=False,
+            scale_tma_aligned=False,
+            scale_ue8m0=False,
+            fuse_silu_and_mul=False,
+            masked_m=None,
+        )
+        is not None
+    )
+
+
+def test_tilekernels_swiglu_quant_respects_row_threshold() -> None:
+    device = _require_tilekernels_swiglu()
+    small_gateup = torch.randn((16, 4096), device=device, dtype=torch.bfloat16)
+    large_gateup = torch.randn((1024, 4096), device=device, dtype=torch.bfloat16)
+
+    assert (
+        deep_gemm_runner._try_tilekernels_swiglu_quant_musa(
+            small_gateup,
+            128,
+            None,
+        )
+        is None
+    )
+    assert (
+        deep_gemm_runner._try_tilekernels_swiglu_quant_musa(
+            large_gateup,
+            128,
+            None,
+        )
+        is not None
+    )
+
+
+def _assert_fp8_real_shape_mostly_exact(
+    output: torch.Tensor,
+    reference: torch.Tensor,
+    *,
+    min_exact_rate: float = 0.99999,
+) -> None:
+    output_u8 = output.view(torch.uint8).cpu()
+    reference_u8 = reference.view(torch.uint8).cpu()
+    exact_rate = (output_u8 == reference_u8).float().mean().item()
+    assert exact_rate >= min_exact_rate, (
+        f"FP8 exact rate {exact_rate:.8f} is below {min_exact_rate:.8f}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden"),
+    [
+        (1, 4096),      # decode b1 HC-head quant
+        (16, 4096),     # decode b16 HC-head quant
+        (2048, 4096),   # b16 i128 prefill HC-head quant
+        (8192, 4096),   # b1 i8192 prefill HC-head quant
+        (16, 2048),     # small-M MoE down-input quant
+        (2048, 2048),   # prefill MoE down-input quant
+    ],
+)
+def test_tilekernels_per_token_fp8_quant_matches_sglang_fallback_real_shapes(
+    rows: int,
+    hidden: int,
+) -> None:
+    device = _require_tilekernels_fp8_quant()
+    torch.manual_seed(rows + hidden)
+    x = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16)
+
+    with envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.override(False):
+        ref_q, ref_s = fp8_kernel.sglang_per_token_group_quant_fp8(x, 128)
+    with envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.override(True):
+        out_q, out_s = fp8_kernel.sglang_per_token_group_quant_fp8(x, 128)
+
+    assert tuple(out_q.shape) == (rows, hidden)
+    assert tuple(out_s.shape) == (rows, hidden // 128)
+    torch.testing.assert_close(out_s.cpu(), ref_s.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        out_q.view(torch.uint8).cpu(),
+        ref_q.view(torch.uint8).cpu(),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden2"),
+    [
+        (1, 4096),      # decode single-token MoE SwiGLU+quant
+        (16, 4096),     # decode b16 MoE SwiGLU+quant
+        (2048, 4096),   # b16 i128 prefill MoE SwiGLU+quant
+        (8192, 4096),   # b1 i8192 prefill MoE SwiGLU+quant
+    ],
+)
+def test_silu_and_mul_contig_post_quant_musa_matches_reference_real_shapes(
+    rows: int,
+    hidden2: int,
+) -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    torch.manual_seed(rows + hidden2)
+    input = torch.randn((rows, hidden2), device=device, dtype=torch.bfloat16)
+    output = torch.empty((rows, hidden2 // 2), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty(
+        (rows, hidden2 // 2 // quant_group_size),
+        device=device,
+        dtype=torch.float32,
+    )
+
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    ref_value = reference_swiglu(input)
+    ref_quantized, ref_scale = reference_grouped_fp8_quant(
+        ref_value,
+        quant_group_size,
+    )
+    torch.testing.assert_close(output_scale.cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
+    _assert_fp8_real_shape_mostly_exact(output, ref_quantized)
+
+
+def test_silu_and_mul_contig_post_quant_musa_matches_reference() -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    input = torch.linspace(-3.0, 3.0, steps=4 * 256, device=device, dtype=torch.float32).reshape(4, 256).to(torch.bfloat16)
+    output = torch.empty((4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((4, 1), device=device, dtype=torch.float32)
+
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    ref_value = reference_swiglu(input)
+    ref_quantized, ref_scale = reference_grouped_fp8_quant(ref_value, quant_group_size)
+
+    assert tuple(output.shape) == (4, 128)
+    assert output.dtype == torch.float8_e4m3fn
+    assert_sm90_aligned_scale_contract(output_scale, (4, 1))
+    torch.testing.assert_close(output_scale.cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
+    torch.testing.assert_close(output.float().cpu(), ref_quantized.float().cpu(), rtol=0, atol=0)
+
+
+def test_silu_and_mul_contig_post_quant_musa_respects_swiglu_limit() -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    input = torch.linspace(-8.0, 8.0, steps=2 * 256, device=device, dtype=torch.float32).reshape(2, 256).to(torch.bfloat16)
+    output = torch.empty((2, 128), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((2, 1), device=device, dtype=torch.float32)
+
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+        swiglu_limit=1.5,
+    )
+
+    ref_value = reference_swiglu(input, swiglu_limit=1.5)
+    ref_quantized, ref_scale = reference_grouped_fp8_quant(ref_value, quant_group_size)
+    torch.testing.assert_close(output_scale.cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
+    torch.testing.assert_close(output.float().cpu(), ref_quantized.float().cpu(), rtol=0, atol=0)
+
+
+def test_silu_and_mul_masked_post_quant_musa_scalar_mask_matches_contiguous_prefix() -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    input = torch.linspace(-2.0, 2.0, steps=4 * 256, device=device, dtype=torch.float32).reshape(4, 256).to(torch.bfloat16)
+    output = torch.empty((4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((4, 1), -1.0, device=device, dtype=torch.float32)
+
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        quant_group_size,
+        torch.tensor([2], device=device, dtype=torch.int32),
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    ref_value = reference_swiglu(input[:2])
+    ref_quantized, ref_scale = reference_grouped_fp8_quant(ref_value, quant_group_size)
+    torch.testing.assert_close(output[:2].float().cpu(), ref_quantized.float().cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale[:2].cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
+    torch.testing.assert_close(output[2:].view(torch.uint8).cpu(), torch.full((2, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale[2:].cpu(), torch.full((2, 1), -1.0), rtol=0, atol=0)
+
+
+def test_silu_and_mul_masked_post_quant_musa_only_updates_valid_expert_rows() -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    input = torch.linspace(-2.0, 2.0, steps=3 * 4 * 256, device=device, dtype=torch.float32).reshape(3, 4, 256).to(torch.bfloat16)
+    output = torch.empty((3, 4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((3, 4, 1), -1.0, device=device, dtype=torch.float32)
+    masked_m = torch.tensor([0, 2, 4], device=device, dtype=torch.int32)
+
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        quant_group_size,
+        masked_m,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    assert_sm90_aligned_scale_contract(output_scale, (3, 4, 1))
+    for expert, valid_rows in enumerate(masked_m.cpu().tolist()):
+        if valid_rows == 0:
+            torch.testing.assert_close(output[expert].float().cpu(), torch.full((4, 128), -1.0), rtol=0, atol=0)
+            torch.testing.assert_close(output_scale[expert].cpu(), torch.full((4, 1), -1.0), rtol=0, atol=0)
+            continue
+
+        ref_value = reference_swiglu(input[expert, :valid_rows])
+        ref_quantized, ref_scale = reference_grouped_fp8_quant(ref_value, quant_group_size)
+        torch.testing.assert_close(output[expert, :valid_rows].float().cpu(), ref_quantized.float().cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(output_scale[expert, :valid_rows].cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
+        if valid_rows < input.shape[1]:
+            torch.testing.assert_close(
+                output[expert, valid_rows:].float().cpu(),
+                torch.full((input.shape[1] - valid_rows, 128), -1.0),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                output_scale[expert, valid_rows:].cpu(),
+                torch.full((input.shape[1] - valid_rows, 1), -1.0),
+                rtol=0,
+                atol=0,
+            )
+
+
+def test_silu_and_mul_contig_post_quant_musa_uses_sm90_float32_scale_contract() -> None:
+    device = _require_tilekernels_swiglu()
+    input = torch.randn((2, 256), device=device, dtype=torch.bfloat16)
+    output = torch.empty((2, 128), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((2, 1), device=device, dtype=torch.float32)
+
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        128,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+
+def test_silu_and_mul_contig_post_quant_musa_invokes_tilekernels_quant_path(monkeypatch) -> None:
+    input = torch.randn((2, 256), dtype=torch.bfloat16)
+    output = torch.empty((2, 128), dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((2, 1), dtype=torch.float32)
+    calls = []
+
+    def fake_import_module(name: str):
+        if name != "tile_kernels.quant":
+            raise ImportError(name)
+
+        def fake_swiglu_forward_and_per_token_cast(**kwargs):
+            calls.append(kwargs)
+            assert kwargs["fmt"] == "e4m3"
+            assert kwargs["num_per_channels"] == 128
+            assert kwargs["pos_to_expert"] is None
+            assert kwargs["use_tma_aligned_col_major_sf"] is False
+            assert kwargs["round_sf"] is False
+            assert kwargs["use_packed_ue8m0"] is False
+            return torch.zeros_like(output), torch.full_like(output_scale, 0.25)
+
+        return types.SimpleNamespace(swiglu_forward_and_per_token_cast=fake_swiglu_forward_and_per_token_cast)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        128,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    assert len(calls) == 1
+    torch.testing.assert_close(output.float(), torch.zeros((2, 128)), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale, torch.full((2, 1), 0.25), rtol=0, atol=0)
+
+
+def test_silu_and_mul_contig_post_quant_musa_tilekernels_failure_fails_closed(monkeypatch) -> None:
+    device = get_musa_device()
+    quant_group_size = 128
+    input = torch.linspace(-3.0, 3.0, steps=4 * 256, device=device, dtype=torch.float32).reshape(4, 256).to(torch.bfloat16)
+    output = torch.empty((4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((4, 1), device=device, dtype=torch.float32)
+
+    def fake_import_module(name: str):
+        raise ImportError(name)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    try:
+        silu_and_mul_contig_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            scale_ue8m0=False,
+            transposed=False,
+        )
+    except NotImplementedError as exc:
+        assert "tile_kernels.quant.swiglu_forward_and_per_token_cast" in str(exc)
+    else:
+        raise AssertionError("expected fail-closed NotImplementedError")
+
+
+
+def test_silu_and_mul_masked_post_quant_musa_invokes_tilekernels_quant_path(monkeypatch) -> None:
+    input = torch.randn((3, 4, 256), dtype=torch.bfloat16)
+    output = torch.empty((3, 4, 128), dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((3, 4, 1), -1.0, dtype=torch.float32)
+    masked_m = torch.tensor([0, 2, 4], dtype=torch.int32)
+    calls = []
+
+    def fake_import_module(name: str):
+        if name != "tile_kernels.quant":
+            raise ImportError(name)
+
+        def fake_swiglu_forward_and_per_token_cast(**kwargs):
+            calls.append(kwargs)
+            pos_to_expert = kwargs["pos_to_expert"]
+            assert pos_to_expert is not None
+            torch.testing.assert_close(pos_to_expert.cpu(), torch.tensor([1, 1, 2, 2, 2, 2], dtype=torch.int32))
+            assert kwargs["fmt"] == "e4m3"
+            assert kwargs["num_per_channels"] == 128
+            assert kwargs["use_tma_aligned_col_major_sf"] is False
+            assert kwargs["round_sf"] is False
+            assert kwargs["use_packed_ue8m0"] is False
+            quantized = torch.zeros((6, 128), dtype=torch.float8_e4m3fn)
+            scale = torch.arange(6, dtype=torch.float32).reshape(6, 1) + 0.5
+            return quantized, scale
+
+        return types.SimpleNamespace(swiglu_forward_and_per_token_cast=fake_swiglu_forward_and_per_token_cast)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        128,
+        masked_m,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    assert len(calls) == 1
+    torch.testing.assert_close(output[0].view(torch.uint8).cpu(), torch.full((4, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale[1, :2].cpu(), torch.tensor([[0.5], [1.5]], dtype=torch.float32), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale[2, :4].cpu(), torch.tensor([[2.5], [3.5], [4.5], [5.5]], dtype=torch.float32), rtol=0, atol=0)
+
+
+def test_silu_and_mul_masked_post_quant_musa_scalar_mask_invokes_tilekernels_quant_path(monkeypatch) -> None:
+    input = torch.randn((4, 256), dtype=torch.bfloat16)
+    output = torch.empty((4, 128), dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((4, 1), -1.0, dtype=torch.float32)
+    masked_m = torch.tensor([2], dtype=torch.int32)
+    calls = []
+
+    def fake_import_module(name: str):
+        if name != "tile_kernels.quant":
+            raise ImportError(name)
+
+        def fake_swiglu_forward_and_per_token_cast(**kwargs):
+            calls.append(kwargs)
+            torch.testing.assert_close(kwargs["x"], input[:2].contiguous())
+            torch.testing.assert_close(kwargs["pos_to_expert"].cpu(), torch.zeros(2, dtype=torch.int32))
+            assert kwargs["fmt"] == "e4m3"
+            assert kwargs["num_per_channels"] == 128
+            assert kwargs["use_tma_aligned_col_major_sf"] is False
+            assert kwargs["round_sf"] is False
+            assert kwargs["use_packed_ue8m0"] is False
+            return torch.zeros((2, 128), dtype=torch.float8_e4m3fn), torch.tensor([[0.5], [1.5]], dtype=torch.float32)
+
+        return types.SimpleNamespace(swiglu_forward_and_per_token_cast=fake_swiglu_forward_and_per_token_cast)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        128,
+        masked_m,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    assert len(calls) == 1
+    torch.testing.assert_close(output[:2].float(), torch.zeros((2, 128)), rtol=0, atol=0)
+    torch.testing.assert_close(output[2:].view(torch.uint8), torch.full((2, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(output_scale, torch.tensor([[0.5], [1.5], [-1.0], [-1.0]], dtype=torch.float32), rtol=0, atol=0)
+
+
+def test_silu_and_mul_masked_post_quant_musa_tilekernels_uses_tensorized_valid_row_order(monkeypatch) -> None:
+    input = torch.arange(3 * 4 * 256, dtype=torch.float32).reshape(3, 4, 256).to(torch.bfloat16)
+    output = torch.empty((3, 4, 128), dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((3, 4, 1), -1.0, dtype=torch.float32)
+    masked_m = torch.tensor([1, 3, 2], dtype=torch.int32)
+    calls = []
+
+    def fake_import_module(name: str):
+        if name != "tile_kernels.quant":
+            raise ImportError(name)
+
+        def fake_swiglu_forward_and_per_token_cast(**kwargs):
+            calls.append(kwargs)
+            packed_input = kwargs["x"]
+            expected_input = torch.cat([input[0, :1], input[1, :3], input[2, :2]], dim=0)
+            torch.testing.assert_close(packed_input, expected_input)
+            torch.testing.assert_close(kwargs["pos_to_expert"].cpu(), torch.tensor([0, 1, 1, 1, 2, 2], dtype=torch.int32))
+            quantized = torch.arange(6 * 128, dtype=torch.float32).reshape(6, 128).to(torch.float8_e4m3fn)
+            scale = torch.arange(6, dtype=torch.float32).reshape(6, 1) + 10.0
+            return quantized, scale
+
+        return types.SimpleNamespace(swiglu_forward_and_per_token_cast=fake_swiglu_forward_and_per_token_cast)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        output,
+        output_scale,
+        128,
+        masked_m,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+
+    assert len(calls) == 1
+    expected_scale = torch.full((3, 4, 1), -1.0, dtype=torch.float32)
+    expected_scale[0, :1] = torch.tensor([[10.0]])
+    expected_scale[1, :3] = torch.tensor([[11.0], [12.0], [13.0]])
+    expected_scale[2, :2] = torch.tensor([[14.0], [15.0]])
+    torch.testing.assert_close(output_scale, expected_scale, rtol=0, atol=0)
+    torch.testing.assert_close(output[0, 1:].view(torch.uint8), torch.full((3, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(output[1, 3:].view(torch.uint8), torch.full((1, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(output[2, 2:].view(torch.uint8), torch.full((2, 128), 0xB8, dtype=torch.uint8), rtol=0, atol=0)
+
+
+def test_silu_and_mul_masked_post_quant_musa_rejects_non_sm90_scale_modes_before_fallback(monkeypatch) -> None:
+    input = torch.randn((4, 256), dtype=torch.bfloat16)
+    output = torch.empty((4, 128), dtype=torch.float8_e4m3fn)
+    output_scale = torch.empty((4, 1), dtype=torch.float32)
+
+    class HostileMaskedM:
+        def numel(self):
+            raise AssertionError("unsupported masked scale modes must fail before reading masked_m")
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("unsupported masked scale modes must fail before fallback work")
+
+    monkeypatch.setattr(MUSA_OPS, "_try_tile_swiglu_per_token_cast_musa", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_try_tile_swiglu_expert_post_quant_musa", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    for kwargs, expected in [
+        ({"scale_ue8m0": True}, "UE8M0"),
+        ({"transposed": True}, "transposed"),
+        ({"swizzle": True}, "swizzled"),
+    ]:
+        with pytest.raises(NotImplementedError, match=expected):
+            silu_and_mul_masked_post_quant_musa(
+                input,
+                output,
+                output_scale,
+                128,
+                HostileMaskedM(),
+                **kwargs,
+            )
+
+
+
+def test_silu_and_mul_masked_post_quant_musa_scalar_mask_tilekernels_failure_fails_closed(monkeypatch) -> None:
+    device = get_musa_device()
+    input = torch.linspace(-2.0, 2.0, steps=4 * 256, device=device, dtype=torch.float32).reshape(4, 256).to(torch.bfloat16)
+    output = torch.empty((4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((4, 1), -1.0, device=device, dtype=torch.float32)
+    masked_m = torch.tensor([2], device=device, dtype=torch.int32)
+
+    def fake_import_module(name: str):
+        raise ImportError(name)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    try:
+        silu_and_mul_masked_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            128,
+            masked_m,
+            scale_ue8m0=False,
+            transposed=False,
+        )
+    except NotImplementedError as exc:
+        assert "tile_kernels.quant.swiglu_forward_and_per_token_cast" in str(exc)
+    else:
+        raise AssertionError("expected fail-closed NotImplementedError")
+
+
+def test_silu_and_mul_masked_post_quant_musa_tilekernels_failure_fails_closed(monkeypatch) -> None:
+    device = get_musa_device()
+    quant_group_size = 128
+    input = torch.linspace(-2.0, 2.0, steps=3 * 4 * 256, device=device, dtype=torch.float32).reshape(3, 4, 256).to(torch.bfloat16)
+    output = torch.empty((3, 4, 128), device=device, dtype=torch.float8_e4m3fn)
+    output.view(torch.uint8).fill_(0xB8)
+    output_scale = torch.full((3, 4, 1), -1.0, device=device, dtype=torch.float32)
+    masked_m = torch.tensor([1, 0, 3], device=device, dtype=torch.int32)
+
+    def fake_import_module(name: str):
+        raise ImportError(name)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("fallback path was used")
+
+    monkeypatch.setattr(MUSA_OPS.importlib, "import_module", fake_import_module)
+    monkeypatch.setattr(MUSA_OPS, "_tile_swiglu_forward", fail_fallback)
+    monkeypatch.setattr(MUSA_OPS, "_quantize_fp8_grouped", fail_fallback)
+
+    try:
+        silu_and_mul_masked_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            masked_m,
+            scale_ue8m0=False,
+            transposed=False,
+        )
+    except NotImplementedError as exc:
+        assert "tile_kernels.quant.swiglu_forward_and_per_token_cast" in str(exc)
+    else:
+        raise AssertionError("expected fail-closed NotImplementedError")

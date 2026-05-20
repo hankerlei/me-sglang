@@ -58,6 +58,9 @@ else:
 
 _MASKED_GEMM_FAST_ACT = get_bool_env_var("SGLANG_MASKED_GEMM_FAST_ACT")
 _DEEPGEMM_ON_H20 = get_bool_env_var("SGLANG_DEEPGEMM_ON_H20")
+# TileKernels fused SwiGLU+quant wins on prefill-sized M; decode small-M stays
+# on the existing split path until a subwarp-per-group TileKernels kernel exists.
+_TILEKERNELS_SWIGLU_QUANT_MIN_ROWS = 1024
 
 
 def _try_tilekernels_swiglu_quant_musa(
@@ -66,6 +69,12 @@ def _try_tilekernels_swiglu_quant_musa(
     swiglu_limit: Optional[float],
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_SWIGLU_QUANT.get()):
+        return None
+    if (
+        gateup_output.dim() == 2
+        and gateup_output.shape[0]
+        < _TILEKERNELS_SWIGLU_QUANT_MIN_ROWS
+    ):
         return None
     if (
         gateup_output.dim() != 2

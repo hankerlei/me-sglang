@@ -1220,7 +1220,7 @@ class CudaGraphRunner:
         )
 
         # If the current hidden mode is no longer aligned with the required hidden mode, we need to set it to what is required and re-capture
-        if self.capture_hidden_mode != required_capture_hidden_mode:
+        if self.capture_hidden_mode < required_capture_hidden_mode:
             self.capture_hidden_mode = required_capture_hidden_mode
             self.capture()
 

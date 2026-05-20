@@ -68,9 +68,13 @@ def _tilelang_musa_compile_profile_flags(default_profile: str | None = None) -> 
         return _TILELANG_MUSA_OPT1_DEVICE_COMPILE_FLAGS
     if profile == "ls":
         return _TILELANG_MUSA_LS_DEVICE_COMPILE_FLAGS
+    if profile == "dsa":
+        return _TILELANG_MUSA_DSA_DEVICE_COMPILE_FLAGS
+    if profile == "dsa_full":
+        return _TILELANG_MUSA_DSA_FULL_DEVICE_COMPILE_FLAGS
     raise ValueError(
         "Unsupported SGLANG_DEEPSEEK_V4_MUSA_TILELANG_COMPILE_PROFILE="
-        f"{profile!r}; expected one of default,opt1,ls"
+        f"{profile!r}; expected one of default,opt1,ls,dsa,dsa_full"
     )
 
 def _tilelang_musa_pass_configs(tilelang, *, compile_profile: str | None = None):
@@ -112,6 +116,29 @@ def _tilelang_musa_burst_reduce_pass_configs(tilelang, *, compile_profile: str |
     if compile_flags is not None:
         pass_configs[tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = compile_flags
     return pass_configs
+
+def _tilelang_musa_reduce_profile_pass_configs(
+    tilelang,
+    *,
+    compile_profile: str | None = None,
+    reduce_profile: str = "burst",
+):
+    profile = (reduce_profile or "burst").strip().lower()
+    if profile in {"burst", "reduce_burst", "default", "1", "true"}:
+        return _tilelang_musa_burst_reduce_pass_configs(
+            tilelang,
+            compile_profile=compile_profile,
+        )
+    if profile in {"noburst", "no_burst", "plain", "0", "false"}:
+        pass_configs = {tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True}
+        compile_flags = _tilelang_musa_compile_profile_flags(compile_profile)
+        if compile_flags is not None:
+            pass_configs[tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = compile_flags
+        return pass_configs
+    raise ValueError(
+        "Unsupported TileLang MUSA reduce_profile="
+        f"{reduce_profile!r}; expected burst or noburst"
+    )
 
 def _tilelang_musa_aggressive_pass_configs(
     tilelang,

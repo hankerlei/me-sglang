@@ -118,6 +118,10 @@ else:
     fp8_max = torch.finfo(fp8_dtype).max
 fp8_min = -fp8_max
 
+# TileKernels per-token quant is faster for prefill-sized M, while the SGLang
+# JIT subwarp scheduler is faster for decode small-M.
+_TILEKERNELS_FP8_QUANT_MIN_ROWS = 512
+
 
 def _try_tilekernels_per_token_cast_musa(
     x: torch.Tensor,
@@ -129,6 +133,11 @@ def _try_tilekernels_per_token_cast_musa(
     masked_m: Optional[torch.Tensor],
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.get()):
+        return None
+    if (
+        x.dim() == 2
+        and x.shape[0] < _TILEKERNELS_FP8_QUANT_MIN_ROWS
+    ):
         return None
     if (
         x.dim() != 2

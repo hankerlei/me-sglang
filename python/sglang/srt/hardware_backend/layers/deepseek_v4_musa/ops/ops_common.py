@@ -13,10 +13,10 @@ except ModuleNotFoundError:
 _MUSA_FALLBACK_LOGGER = logging.getLogger("sglang.musa.fallback")
 
 def _debug_musa_allow_torch_fallback() -> bool:
-    return (
-        os.environ.get("SGLANG_MUSA_ALLOW_TORCH_FALLBACK") == "1"
-        or os.environ.get("SGLANG_DEBUG_MUSA_ALLOW_TORCH_FALLBACK") == "1"
-    )
+    # Torch fallbacks are intentionally disabled on MUSA production paths: they
+    # are slow and can introduce graph-capture host syncs. Keep call sites
+    # fail-closed instead of honoring debug opt-ins.
+    return False
 
 def _debug_musa_torch_fallback(reason: str) -> None:
     _MUSA_FALLBACK_LOGGER.warning("MUSA torch fallback: %s", reason)
