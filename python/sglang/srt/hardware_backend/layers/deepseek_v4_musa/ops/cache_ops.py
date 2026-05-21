@@ -10,6 +10,7 @@ from ..kernels.cache_kernels import (
     _tilelang_pack_store_flashmla_cache_decode_vec2_kernel,
     _tilelang_pack_store_flashmla_cache_decode_x4_kernel,
     _tilelang_pack_store_indexer_cache_kernel,
+    _tilelang_pack_store_indexer_cache_decode_x4_kernel,
     _tilelang_pack_store_flashmla_cache_nv_block_kernel,
     _tilelang_pack_store_flashmla_cache_vector_kernel,
     _tilelang_pack_store_flashmla_cache_c128_kernel,
@@ -296,14 +297,31 @@ def _try_tilelang_pack_store_indexer_cache_musa(
     if not indices.is_contiguous():
         return False
     input_storage = input.as_strided((input.untyped_storage().nbytes() // input.element_size(),), (1,), storage_offset=0)
-    kernel = _tilelang_pack_store_indexer_cache_kernel(
-        input_dtype,
-        cache.shape[1],
-        page_size,
-        threads=128,
-    )
-    try:
-        kernel(
+    # Keep decode coverage for M1..M16. Larger prefill-like shapes stay on the
+    # existing kernel because the x4 structure is tuned for small decode batches.
+    use_decode_x4 = input.shape[0] <= 16 and page_size > 0 and cache.shape[1] % 4 == 0
+    if use_decode_x4:
+        kernel = _tilelang_pack_store_indexer_cache_decode_x4_kernel(
+            input_dtype,
+            cache.shape[1],
+            page_size,
+        )
+        kernel_args = (
+            input_storage,
+            cache,
+            cache.view(torch.uint32),
+            indices,
+            int(input.storage_offset()),
+            int(input.stride(0)),
+        )
+    else:
+        kernel = _tilelang_pack_store_indexer_cache_kernel(
+            input_dtype,
+            cache.shape[1],
+            page_size,
+            threads=128,
+        )
+        kernel_args = (
             input_storage,
             cache,
             cache.view(torch.float8_e4m3fn),
@@ -312,6 +330,8 @@ def _try_tilelang_pack_store_indexer_cache_musa(
             int(input.storage_offset()),
             int(input.stride(0)),
         )
+    try:
+        kernel(*kernel_args)
     except Exception:
         return False
     return True

@@ -2481,6 +2481,107 @@ def _tilelang_pack_store_indexer_cache_kernel(
 
     return pack_store_indexer_cache_kernel
 
+@lru_cache(maxsize=None)
+def _tilelang_pack_store_indexer_cache_decode_x4_kernel(
+    input_dtype: str,
+    page_bytes: int,
+    page_size: int,
+):
+    import tilelang
+    import tilelang.language as T
+
+    num_tokens = T.dynamic("num_tokens")
+    num_pages = T.dynamic("num_pages")
+    num_input_elements = T.dynamic("num_input_elements")
+    head_dim = 128
+    scale_bytes = 4
+    row_bytes = head_dim + scale_bytes
+    threads = 128
+    tokens_per_cta = 4
+    values_per_lane = 4
+    page_size_is_pow2 = page_size > 0 and (page_size & (page_size - 1)) == 0
+    page_size_shift = page_size.bit_length() - 1 if page_size_is_pow2 else 0
+    page_size_mask = page_size - 1
+    prelude = r"""
+#include <tl_templates/musa/common.h>
+#include <tl_templates/musa/cvt.h>
+#include <tl_templates/musa/musa_fp8.h>
+__device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float x1, float x2, float x3) {
+  fp8_e4_4_t packed = tl::cvt_float_to_fp8e4m3_x4(make_float4(x0, x1, x2, x3));
+  return *reinterpret_cast<uint32_t*>(&packed);
+}
+"""
+
+    def abs_f32(value):
+        return T.if_then_else(value < 0.0, -value, value)
+
+    def page_index_and_offset(loc):
+        if page_size_is_pow2:
+            return loc >> page_size_shift, loc & page_size_mask
+        return loc // page_size, loc % page_size
+
+    @_tilelang_jit(
+        tilelang,
+        "dsv4_indexer_cache_pack_store_decode_x4",
+        pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
+    )
+    def pack_store_indexer_cache_decode_x4_kernel(
+        input_storage: T.Tensor[(num_input_elements,), input_dtype],
+        cache_u8: T.Tensor[(num_pages, page_bytes), T.uint8],
+        cache_u32: T.Tensor[(num_pages, page_bytes // 4), T.uint32],
+        indices: T.Tensor[(num_tokens,), T.int32],
+        input_base_offset: T.int64,
+        input_row_stride: T.int64,
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, tokens_per_cta), threads=threads, prelude=prelude) as block_id:
+            tx = T.get_thread_binding()
+            lane = tx % 32
+            warp = tx // 32
+            token_id = block_id * tokens_per_cta + warp
+            elem_base = lane * values_per_lane
+            valid = token_id < num_tokens
+
+            vals = T.alloc_local((values_per_lane,), dtype=T.float32)
+            local_amax = T.alloc_local((1,), dtype=T.float32)
+            local_amax[0] = 0.0
+
+            if valid:
+                input_base_i64 = (
+                    input_base_offset
+                    + T.Cast("int64", token_id) * input_row_stride
+                    + T.Cast("int64", elem_base)
+                )
+                for vec in T.vectorized(values_per_lane):
+                    vals[vec] = T.Cast("float32", input_storage[input_base_i64 + T.Cast("int64", vec)])
+                    local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
+
+                local_amax[0] = T.warp_reduce_max(local_amax[0])
+
+                loc = indices[token_id]
+                page_idx, token_offset = page_index_and_offset(loc)
+                page_idx_i64 = T.Cast("int64", page_idx)
+                token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
+                token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast("int64", 4)
+
+                scale = T.max(local_amax[0], 1.0e-4) / 448.0
+                inv_scale = 1.0 / scale
+                packed = T.call_extern(
+                    "uint32",
+                    "tl_dsv4_pack_fp8x4_e4m3_u32",
+                    T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                )
+                T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed)
+                if lane == 0:
+                    cache_u32[
+                        page_idx_i64,
+                        token_scale_offset_u32_i64,
+                    ] = T.reinterpret("uint32", scale)
+
+    return pack_store_indexer_cache_decode_x4_kernel
+
 __all__ = [
     '_tilelang_pack_store_flashmla_cache_nv_block_kernel',
     '_tilelang_pack_store_flashmla_cache_decode_x4_kernel',
@@ -2491,6 +2592,7 @@ __all__ = [
     '_tilelang_pack_store_flashmla_cache_warp_col_fused_kernel',
     '_tilelang_pack_store_flashmla_cache_kernel',
     '_tilelang_pack_store_indexer_cache_kernel',
+    '_tilelang_pack_store_indexer_cache_decode_x4_kernel',
     '_tilelang_pack_store_flashmla_cache_warp_col_kernel',
     '_tilelang_pack_store_flashmla_cache_warp_col_split_kernel',
     '_tilelang_pack_store_flashmla_cache_c128_kernel',
