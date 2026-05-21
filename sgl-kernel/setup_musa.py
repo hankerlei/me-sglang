@@ -393,8 +393,8 @@ mcc_private_use_flags = [
     "-mtgpu-enchanced-minreg-schedule=1",
     "-mllvm",
     "-mtgpu-enable-preisel-sinking=0",
-    "-mllvm",
-    "-mtgpu-attr-alloc-first=1",
+    #"-mllvm",
+    #"-mtgpu-attr-alloc-first=1",
     "-mllvm",
     "-misched-recompute-slotindex",
 ]
