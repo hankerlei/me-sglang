@@ -23,6 +23,18 @@ def _is_musa_tensor(tensor: torch.Tensor) -> bool:
     return tensor.device.type == "musa"
 
 
+def _env_enabled(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "off", "no")
+
+
+def _musa_tilelang_rope_enabled() -> bool:
+    return _env_enabled("SGLANG_OPT_DSV4_MUSA_TILELANG_ROPE")
+
+
+def _musa_tilelang_compress_enabled() -> bool:
+    return _env_enabled("SGLANG_OPT_DSV4_MUSA_TILELANG_COMPRESS")
+
+
 def make_name(name: str) -> str:
     return f"dpsk_v4_{name}"
 
@@ -672,7 +684,7 @@ def compress_forward(
     seq_lens: Optional[torch.Tensor] = None,
     extend_lens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if _is_musa_tensor(kv_score_input):
+    if _is_musa_tensor(kv_score_input) and _musa_tilelang_compress_enabled():
         assert head_dim % 128 == 0
         num_q_tokens = kv_score_input.shape[0]
         if out is None:
@@ -822,7 +834,7 @@ def compress_fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
 ) -> None:
-    if _is_musa_tensor(kv):
+    if _is_musa_tensor(kv) and _musa_tilelang_compress_enabled() and _musa_tilelang_rope_enabled():
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
             compress_fused_norm_rope_inplace_musa,
             compress_fused_norm_rope_prefill_inplace_musa,
@@ -867,7 +879,7 @@ def fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
-    if _is_musa_tensor(kv):
+    if _is_musa_tensor(kv) and _musa_tilelang_rope_enabled():
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import fused_norm_rope_inplace_musa
 
         fused_norm_rope_inplace_musa(kv, weight, eps, freq_cis, positions)
@@ -893,7 +905,7 @@ def fused_rope(
     positions: torch.Tensor,
     inverse: bool = False,
 ) -> None:
-    if _is_musa_tensor(q):
+    if _is_musa_tensor(q) and _musa_tilelang_rope_enabled():
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import fused_rope_musa
 
         fused_rope_musa(q, k, freqs_cis, positions, inverse)

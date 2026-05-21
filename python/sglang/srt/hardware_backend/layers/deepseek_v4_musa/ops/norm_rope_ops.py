@@ -731,6 +731,17 @@ def _tilelang_rope_inplace_musa_result(
                 positions_dtype,
             )
         x_storage = x.as_strided((x.untyped_storage().nbytes() // x.element_size(),), (1,), storage_offset=0)
+        if os.environ.get("SGLANG_DSV4_MUSA_ROPE_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on"):
+            print(
+                "[dsv4_musa_rope_debug] "
+                f"name={name} use_flat={use_flat} input_dtype={input_dtype} "
+                f"positions_dtype={positions_dtype} num_heads={num_heads} head_dim={x.shape[-1]} "
+                f"x={_rope_tensor_summary(name, x)} "
+                f"x_storage_numel={x_storage.numel()} "
+                f"freqs_real_imag={_rope_tensor_summary('freqs_real_imag', freqs_real_imag)} "
+                f"positions={_rope_tensor_summary('positions', positions)} inverse={inverse}",
+                flush=True,
+            )
         kernel(
             x_storage,
             freqs_real_imag,
