@@ -28,7 +28,8 @@ def _env_enabled(name: str, default: str = "1") -> bool:
 
 
 def _musa_tilelang_rope_enabled() -> bool:
-    return _env_enabled("SGLANG_OPT_DSV4_MUSA_TILELANG_ROPE")
+    # Keep TileLang RoPE opt-in until the MUSA graph-capture issue is fixed.
+    return _env_enabled("SGLANG_OPT_DSV4_MUSA_TILELANG_ROPE", default="0")
 
 
 def _musa_tilelang_compress_enabled() -> bool:
@@ -85,6 +86,16 @@ def _jit_topk_module() -> Module:
         *args,
         cuda_files=["deepseek_v4/topk.cuh"],
         cuda_wrappers=[("topk_transform", f"TopK512Kernel<{args}>::transform")],
+    )
+
+
+@cache_once
+def _jit_topk_musa_module() -> Module:
+    return load_jit(
+        make_name("topk_musa"),
+        cuda_files=["deepseek_v4/topk_musa.cuh"],
+        cuda_wrappers=[("topk_transform", "MusaTopK512Kernel::transform")],
+        extra_cuda_cflags=["-use_fast_math"],
     )
 
 
@@ -363,6 +374,22 @@ def topk_transform_512(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
+    if (
+        _is_musa_tensor(scores)
+        and os.getenv("SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK512") == "1"
+        and out_page_indices.shape[1] == 512
+    ):
+        module = _jit_topk_musa_module()
+        module.topk_transform(
+            scores,
+            seq_lens,
+            page_tables,
+            out_page_indices,
+            page_size,
+            out_raw_indices,
+        )
+        return
+
     if out_page_indices.shape[1] == 512:
         module = _jit_topk_module()
     else:
