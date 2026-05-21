@@ -16,7 +16,7 @@ from ..kernels.routing_kernels import (
     _tilelang_topk_ids_logical_to_physical_static_int32_kernel,
     _tilelang_topk_ids_logical_to_physical_static_int64_kernel,
 )
-from .ops_common import dsv4_prefill_dump, _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor
+from .ops_common import _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor
 
 _ROUTING_TRACE_ENV = "SGLANG_DEEPSEEK_V4_MUSA_ROUTING_TRACE_DISPATCH"
 
@@ -296,15 +296,6 @@ def hash_topk_musa(
     if scoring_func != "sqrtsoftplus":
         raise NotImplementedError(f"Unsupported DeepSeekV4 hash topk scoring_func={scoring_func!r}")
 
-    dsv4_prefill_dump(
-        "hash_topk_input",
-        router_logits=router_logits,
-        input_ids=input_ids,
-        tid2eid=tid2eid,
-        num_fused_shared_experts=num_fused_shared_experts,
-        routed_scaling_factor=routed_scaling_factor,
-        scoring_func=scoring_func,
-    )
     tilelang_result = _try_tilelang_hash_topk_musa(
         router_logits,
         input_ids,
@@ -314,11 +305,6 @@ def hash_topk_musa(
     )
     if tilelang_result is not None:
         routed_scores, routed_ids = tilelang_result
-        dsv4_prefill_dump(
-            "hash_topk_tilelang_output",
-            routed_scores=routed_scores,
-            routed_ids=routed_ids,
-        )
         return tilelang_result
 
     _routing_torch_fallback_guard(
@@ -337,11 +323,6 @@ def hash_topk_musa(
     routed_ids = tid2eid[input_ids].to(torch.int64)
     routed_scores = _sqrtsoftplus(router_logits).gather(1, routed_ids).to(torch.float32)
     routed_scores = _normalize_topk_weights_musa(routed_scores)
-    dsv4_prefill_dump(
-        "hash_topk_fallback_output",
-        routed_scores=routed_scores,
-        routed_ids=routed_ids,
-    )
 
     if num_fused_shared_experts == 0:
         return routed_scores, routed_ids

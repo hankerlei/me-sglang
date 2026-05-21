@@ -85,8 +85,6 @@ get_paged_mqa_logits_metadata_musa = MUSA_OPS.get_paged_mqa_logits_metadata_musa
 
 rmsnorm_self_musa = MUSA_OPS.rmsnorm_self_musa
 
-topk_transform_512_musa = MUSA_OPS.topk_transform_512_musa
-
 @dataclass
 class _DecodePlan:
     seq_lens: torch.Tensor
@@ -297,58 +295,6 @@ def _rope_reference(x: torch.Tensor, freqs: torch.Tensor, positions: torch.Tenso
     freqs_for_pos = freqs[positions.long()].unsqueeze(1).to(torch.complex64)
     rotated = x_complex / freqs_for_pos if inverse else x_complex * freqs_for_pos
     return torch.view_as_real(rotated).flatten(-2).to(x.dtype)
-
-def _topk_transform_expected_pages(
-    raw_indices: torch.Tensor,
-    page_tables: torch.Tensor,
-    page_size: int,
-) -> torch.Tensor:
-    expected = torch.full_like(raw_indices, -1)
-    for batch_id in range(raw_indices.shape[0]):
-        valid = raw_indices[batch_id] >= 0
-        if valid.any():
-            raw = raw_indices[batch_id, valid]
-            page_id = torch.div(raw, page_size, rounding_mode="floor").long()
-            offset = raw - page_id.to(torch.int32) * page_size
-            expected[batch_id, valid] = page_tables[batch_id, page_id] * page_size + offset
-    return expected
-
-def _assert_topk_transform_matches_reference(
-    scores: torch.Tensor,
-    seq_lens: torch.Tensor,
-    page_size: int,
-    topk: int,
-) -> None:
-    batch_size, max_seq_len = scores.shape
-    num_pages = (max_seq_len + page_size - 1) // page_size
-    page_tables = torch.arange(batch_size * num_pages, dtype=torch.int32).reshape(batch_size, num_pages) + 100
-    out_page_indices = torch.empty((batch_size, topk), dtype=torch.int32)
-    out_raw_indices = torch.empty((batch_size, topk), dtype=torch.int32)
-
-    topk_transform_512_musa(scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices)
-
-    for batch_id, seq_len_value in enumerate(seq_lens.tolist()):
-        actual_raw = out_raw_indices[batch_id]
-        if seq_len_value <= topk:
-            expected_raw = torch.full((topk,), -1, dtype=torch.int32)
-            if seq_len_value > 0:
-                expected_raw[:seq_len_value] = torch.arange(seq_len_value, dtype=torch.int32)
-            torch.testing.assert_close(actual_raw, expected_raw, rtol=0, atol=0)
-        else:
-            expected_raw = torch.topk(scores[batch_id, :seq_len_value], k=topk, largest=True, sorted=False).indices.to(
-                torch.int32
-            )
-            torch.testing.assert_close(actual_raw.sort().values, expected_raw.sort().values, rtol=0, atol=0)
-            assert torch.unique(actual_raw).numel() == topk
-            assert int(actual_raw.min().item()) >= 0
-            assert int(actual_raw.max().item()) < seq_len_value
-
-    expected_page_indices = _topk_transform_expected_pages(out_raw_indices, page_tables, page_size)
-    torch.testing.assert_close(out_page_indices, expected_page_indices, rtol=0, atol=0)
-
-    out_page_indices_without_raw = torch.empty((batch_size, topk), dtype=torch.int32)
-    topk_transform_512_musa(scores, seq_lens, page_tables, out_page_indices_without_raw, page_size)
-    torch.testing.assert_close(out_page_indices_without_raw, expected_page_indices, rtol=0, atol=0)
 
 def test_compress_forward_musa_prefill_generates_plan_without_cuda_jit(monkeypatch) -> None:
     deepseek_v4_module = _load_deepseek_v4_module_for_validator()
@@ -1341,43 +1287,6 @@ def test_compress_forward_musa_decode_env_allows_torch_fallback(monkeypatch) -> 
     )
 
     assert got.shape == (1, head_dim)
-
-def test_compress_forward_musa_ratio128_decode_dumps_tilelang_miss_metadata(monkeypatch) -> None:
-    records = []
-
-    def fake_dump(stage: str, **values) -> None:
-        records.append((stage, values))
-
-    head_dim = 128
-    kv_score_buffer = torch.zeros((1, 128, head_dim * 2), dtype=torch.float32)
-    kv_score_input = torch.zeros((1, head_dim * 2), dtype=torch.float32)
-    ape = torch.zeros((128, head_dim), dtype=torch.float32)
-    indices = torch.tensor([0], dtype=torch.int32)
-    plan = _DecodePlan(torch.tensor([128], dtype=torch.int32), compress_ratio=128)
-
-    monkeypatch.setattr(MUSA_OPS, "dsv4_prefill_dump", fake_dump)
-    monkeypatch.setattr(MUSA_OPS, "_is_musa_tensor", lambda tensor: tensor is kv_score_input)
-    monkeypatch.setattr(MUSA_OPS, "_musa_graph_capture_enabled", lambda: True)
-
-    with pytest.raises(NotImplementedError, match="ratio128 decode"):
-        compress_forward_musa(
-            kv_score_buffer=kv_score_buffer,
-            kv_score_input=kv_score_input,
-            ape=ape,
-            indices=indices,
-            plan=plan,
-            extra_data=None,
-            head_dim=head_dim,
-            compress_ratio=128,
-        )
-
-    assert [stage for stage, _ in records] == [
-        "compress_forward_decode_ratio128_input",
-        "compress_forward_decode_ratio128_tilelang_miss",
-    ]
-    torch.testing.assert_close(records[0][1]["seq_lens"], plan.seq_lens, rtol=0, atol=0)
-    assert records[0][1]["plan_type"] == "_DecodePlan"
-    assert records[1][1]["tilelang_failure"] is not None
 
 def test_compress_forward_musa_ratio4_flat_decode_reports_strict_e2e_metadata(monkeypatch) -> None:
     head_dim = 128

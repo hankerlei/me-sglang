@@ -32,7 +32,6 @@ from .ops_common import (
     _debug_musa_torch_fallback,
     _has_musa_tensor,
     _musa_graph_capture_enabled,
-    dsv4_prefill_dump,
 )
 
 _FREQS_REAL_IMAG_CACHE: dict[tuple[int, str, torch.dtype, tuple[int, ...]], torch.Tensor] = {}
@@ -1362,32 +1361,8 @@ def compress_fused_norm_rope_prefill_inplace_musa(
     ragged_ids = rows[:, 0].to(device=kv.device, dtype=torch.long)
     positions = rows[:, 2].to(device=kv.device, dtype=torch.int32)
     transformed = kv.index_select(0, ragged_ids).clone()
-    dsv4_prefill_dump(
-        "compress_fused_norm_rope_prefill_before",
-        kv=kv,
-        weight=weight,
-        freq_cis=freq_cis,
-        compress_plan=compress_plan,
-        rows=rows,
-        ragged_ids=ragged_ids,
-        positions=positions,
-        transformed=transformed,
-        eps=eps,
-    )
     fused_norm_rope_inplace_musa(transformed, weight, eps, freq_cis, positions)
-    dsv4_prefill_dump(
-        "compress_fused_norm_rope_prefill_after",
-        transformed=transformed,
-        positions=positions,
-        eps=eps,
-    )
     kv.index_copy_(0, ragged_ids, transformed)
-    dsv4_prefill_dump(
-        "compress_fused_norm_rope_prefill_written",
-        kv=kv,
-        ragged_ids=ragged_ids,
-        transformed=transformed,
-    )
 
 __all__ = [
     '_try_tilelang_rmsnorm_self_musa',

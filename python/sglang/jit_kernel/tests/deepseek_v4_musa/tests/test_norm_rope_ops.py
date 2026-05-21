@@ -85,8 +85,6 @@ get_paged_mqa_logits_metadata_musa = MUSA_OPS.get_paged_mqa_logits_metadata_musa
 
 rmsnorm_self_musa = MUSA_OPS.rmsnorm_self_musa
 
-topk_transform_512_musa = MUSA_OPS.topk_transform_512_musa
-
 @dataclass
 class _DecodePlan:
     seq_lens: torch.Tensor
@@ -284,58 +282,6 @@ def _rope_hadamard_reference(
     rotated = q.float().clone()
     rotated[..., -64:] = _rope_reference(q[..., -64:], freqs, positions).float()
     return _hadamard_reference(rotated, scale).to(q.dtype)
-
-def _topk_transform_expected_pages(
-    raw_indices: torch.Tensor,
-    page_tables: torch.Tensor,
-    page_size: int,
-) -> torch.Tensor:
-    expected = torch.full_like(raw_indices, -1)
-    for batch_id in range(raw_indices.shape[0]):
-        valid = raw_indices[batch_id] >= 0
-        if valid.any():
-            raw = raw_indices[batch_id, valid]
-            page_id = torch.div(raw, page_size, rounding_mode="floor").long()
-            offset = raw - page_id.to(torch.int32) * page_size
-            expected[batch_id, valid] = page_tables[batch_id, page_id] * page_size + offset
-    return expected
-
-def _assert_topk_transform_matches_reference(
-    scores: torch.Tensor,
-    seq_lens: torch.Tensor,
-    page_size: int,
-    topk: int,
-) -> None:
-    batch_size, max_seq_len = scores.shape
-    num_pages = (max_seq_len + page_size - 1) // page_size
-    page_tables = torch.arange(batch_size * num_pages, dtype=torch.int32).reshape(batch_size, num_pages) + 100
-    out_page_indices = torch.empty((batch_size, topk), dtype=torch.int32)
-    out_raw_indices = torch.empty((batch_size, topk), dtype=torch.int32)
-
-    topk_transform_512_musa(scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices)
-
-    for batch_id, seq_len_value in enumerate(seq_lens.tolist()):
-        actual_raw = out_raw_indices[batch_id]
-        if seq_len_value <= topk:
-            expected_raw = torch.full((topk,), -1, dtype=torch.int32)
-            if seq_len_value > 0:
-                expected_raw[:seq_len_value] = torch.arange(seq_len_value, dtype=torch.int32)
-            torch.testing.assert_close(actual_raw, expected_raw, rtol=0, atol=0)
-        else:
-            expected_raw = torch.topk(scores[batch_id, :seq_len_value], k=topk, largest=True, sorted=False).indices.to(
-                torch.int32
-            )
-            torch.testing.assert_close(actual_raw.sort().values, expected_raw.sort().values, rtol=0, atol=0)
-            assert torch.unique(actual_raw).numel() == topk
-            assert int(actual_raw.min().item()) >= 0
-            assert int(actual_raw.max().item()) < seq_len_value
-
-    expected_page_indices = _topk_transform_expected_pages(out_raw_indices, page_tables, page_size)
-    torch.testing.assert_close(out_page_indices, expected_page_indices, rtol=0, atol=0)
-
-    out_page_indices_without_raw = torch.empty((batch_size, topk), dtype=torch.int32)
-    topk_transform_512_musa(scores, seq_lens, page_tables, out_page_indices_without_raw, page_size)
-    torch.testing.assert_close(out_page_indices_without_raw, expected_page_indices, rtol=0, atol=0)
 
 def test_rmsnorm_self_musa_matches_reference() -> None:
     q = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.bfloat16)

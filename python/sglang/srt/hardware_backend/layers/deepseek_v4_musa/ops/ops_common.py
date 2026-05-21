@@ -1,14 +1,7 @@
 import logging
-import os
 from typing import Optional
 
 import torch
-
-try:
-    from sglang.srt.debug_utils.deepseek_v4_debug_utils import dsv4_prefill_dump
-except ModuleNotFoundError:
-    def dsv4_prefill_dump(*_args, **_kwargs) -> None:
-        return None
 
 _MUSA_FALLBACK_LOGGER = logging.getLogger("sglang.musa.fallback")
 
@@ -45,7 +38,6 @@ def _musa_graph_capture_enabled() -> bool:
     return False
 
 __all__ = [
-    'dsv4_prefill_dump',
     '_debug_musa_allow_torch_fallback',
     '_debug_musa_torch_fallback',
     '_is_musa_tensor',

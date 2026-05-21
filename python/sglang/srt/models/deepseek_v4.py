@@ -76,7 +76,6 @@ from sglang.srt.utils.hf_transformers_utils import get_rope_config
 logger = logging.getLogger(__name__)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
-_RMSNORM_DEBUG_CALL_ID = 0
 
 
 def _env_flag(name: str) -> bool:
@@ -95,7 +94,6 @@ def _maybe_tilelang_rmsnorm(
     norm: RMSNorm,
     tag: str = "unknown",
 ) -> torch.Tensor:
-    global _RMSNORM_DEBUG_CALL_ID
     if not envs.SGLANG_OPT_USE_TILELANG_RMSNORM.get():
         return norm(x)
     if x.device.type != "musa":
@@ -115,74 +113,7 @@ def _maybe_tilelang_rmsnorm(
         weighted_rmsnorm_musa,
     )
 
-    compare = _env_flag("SGLANG_DSV4_RMSNORM_COMPARE")
-    dump_dir = _os.environ.get("SGLANG_DSV4_RMSNORM_DUMP_DIR", "").strip()
-    dump_tags = _env_csv("SGLANG_DSV4_RMSNORM_DUMP_TAGS")
-    should_dump = bool(dump_dir) and (not dump_tags or any(item in tag for item in dump_tags))
-    dump_ref = should_dump and _env_flag("SGLANG_DSV4_RMSNORM_DUMP_REF")
-    ref = norm(x) if (compare or dump_ref) else None
-    out = weighted_rmsnorm_musa(x, norm.weight, norm.variance_epsilon, tag=tag)
-    if _env_flag("SGLANG_DSV4_RMSNORM_SYNC"):
-        torch.cuda.current_stream().synchronize()
-
-    if compare:
-        call_id = _RMSNORM_DEBUG_CALL_ID
-        _RMSNORM_DEBUG_CALL_ID += 1
-        ref_f = ref.float()
-        out_f = out.float()
-        diff = (ref_f - out_f).abs()
-        finite = bool(torch.isfinite(out_f).all().item())
-        nan_count = int(torch.isnan(out_f).sum().item())
-        logger.warning(
-            "RMSNORM_COMPARE call=%d tag=%s shape=%s in_stride=%s in_offset=%d "
-            "out_stride=%s ref_stride=%s dtype=%s weight_dtype=%s finite=%s "
-            "nan_count=%d max_abs=%.8g mean_abs=%.8g ref_norm=%.8g out_norm=%.8g",
-            call_id,
-            tag,
-            tuple(x.shape),
-            tuple(x.stride()),
-            x.storage_offset(),
-            tuple(out.stride()),
-            tuple(ref.stride()),
-            x.dtype,
-            norm.weight.dtype,
-            finite,
-            nan_count,
-            float(diff.nan_to_num().max().item()),
-            float(diff.nan_to_num().mean().item()),
-            float(ref_f.nan_to_num().norm().item()),
-            float(out_f.nan_to_num().norm().item()),
-        )
-    if should_dump:
-        import torch.distributed as _dist
-
-        rank = _dist.get_rank() if _dist.is_available() and _dist.is_initialized() else 0
-        dump_rank = int(_os.environ.get("SGLANG_DSV4_RMSNORM_DUMP_RANK", "0"))
-        if dump_rank < 0 or rank == dump_rank:
-            call_id = _RMSNORM_DEBUG_CALL_ID
-            if not compare:
-                _RMSNORM_DEBUG_CALL_ID += 1
-            safe_tag = tag.replace(".", "_").replace("/", "_")
-            _os.makedirs(dump_dir, exist_ok=True)
-            dump_path = _os.path.join(dump_dir, f"rmsnorm_rank{rank}_call{call_id:04d}_{safe_tag}.pt")
-            torch.save(
-                {
-                    "tag": tag,
-                    "call_id": call_id,
-                    "rank": rank,
-                    "x": x.detach().cpu(),
-                    "weight": norm.weight.detach().cpu(),
-                    "eps": float(norm.variance_epsilon),
-                    "ref": ref.detach().cpu() if ref is not None else None,
-                    "out": out.detach().cpu(),
-                    "x_stride": tuple(x.stride()),
-                    "x_storage_offset": int(x.storage_offset()),
-                    "out_stride": tuple(out.stride()),
-                },
-                dump_path,
-            )
-            logger.warning("RMSNORM_DUMP tag=%s path=%s", tag, dump_path)
-    return out
+    return weighted_rmsnorm_musa(x, norm.weight, norm.variance_epsilon, tag=tag)
 
 
 if TYPE_CHECKING:

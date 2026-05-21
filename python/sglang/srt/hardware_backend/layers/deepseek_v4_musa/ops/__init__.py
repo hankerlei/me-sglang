@@ -19,7 +19,6 @@ from .ops_common import (
     _has_musa_tensor,
     _is_musa_tensor,
     _musa_graph_capture_enabled,
-    dsv4_prefill_dump,
 )
 
 # Kept for the legacy deepseek_v4_musa_ops facade and tests that monkeypatch
@@ -57,7 +56,6 @@ __all__ = sorted(
         "_is_musa_tensor",
         "_has_musa_tensor",
         "_musa_graph_capture_enabled",
-        "dsv4_prefill_dump",
         *_musa_kernels.__all__,
         *(
             name

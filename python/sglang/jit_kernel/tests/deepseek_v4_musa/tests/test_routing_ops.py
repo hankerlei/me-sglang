@@ -139,9 +139,6 @@ def load_fused_moe_kernels_for_debug_test():
     sys.modules[
         "sglang.srt.debug_utils.deepseek_v4_debug_utils"
     ].__dict__["deepseek_v4_moe_code_path_checker"] = deepseek_v4_moe_code_path_checker_stub
-    sys.modules["sglang.srt.debug_utils.deepseek_v4_debug_utils"].__dict__["dsv4_prefill_dump"] = (
-        lambda *_args, **_kwargs: None
-    )
 
     fp8 = sys.modules["sglang.srt.layers.quantization.fp8_kernel"]
     fp8.__dict__["per_token_group_quant_fp8"] = lambda A, block_k: (
@@ -724,56 +721,6 @@ def test_musa_moe_decode_stub_fp8_operator_chain_boundary() -> None:
     getattr(torch, "musa").synchronize()
     assert tuple(output.shape) == (1, 512)
     assert torch.isfinite(output.float()).all()
-
-
-def test_musa_moe_fp8_debug_log_records_decode_shapes(monkeypatch, capsys) -> None:
-    monkeypatch.setenv("SGLANG_DEBUG_MUSA_FP8_GROUP_QUANT", "1")
-    monkeypatch.setenv("SGLANG_DEBUG_MUSA_FP8_GROUP_QUANT_LIMIT", "1")
-    kernels = load_fused_moe_kernels_for_debug_test()
-    kernels.__dict__["_musa_moe_fp8_quant_debug_count"] = 0
-
-    kernels._debug_musa_moe_fp8_quant_input(
-        torch.empty((1, 4096), device="meta", dtype=torch.bfloat16),
-        torch.empty((256, 128, 4096), device="meta", dtype=torch.float8_e4m3fn),
-        torch.empty((1, 6, 128), device="meta", dtype=torch.bfloat16),
-        None,
-        torch.empty((256, 1, 32), device="meta", dtype=torch.float32),
-        None,
-        torch.empty((1, 6), dtype=torch.bfloat16),
-        torch.empty((1, 6), dtype=torch.int32),
-        torch.empty((64,), dtype=torch.int32),
-        torch.empty((1,), dtype=torch.int32),
-        torch.tensor([64], dtype=torch.int32),
-        128,
-        {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1},
-        6,
-        "w1_curr_hidden_states_decode_repro",
-        False,
-        True,
-        False,
-        False,
-        False,
-        False,
-        [128, 128],
-        True,
-    )
-
-    log = capsys.readouterr().out
-    assert "[SGLANG_DEBUG_MUSA_FP8_GROUP_QUANT]" in log
-    assert "stage=w1_curr_hidden_states_decode_repro" in log
-    assert "A_shape=(1, 4096)" in log
-    assert "B_shape=(256, 128, 4096)" in log
-    assert "C_shape=(1, 6, 128)" in log
-    assert "B_scale_shape=(256, 1, 32)" in log
-    assert "topk_weights_shape=(1, 6)" in log
-    assert "topk_ids_shape=(1, 6)" in log
-    assert "sorted_token_ids_shape=(64,)" in log
-    assert "expert_ids_shape=(1,)" in log
-    assert "num_tokens_post_padded_value=64" in log
-    assert "block_k=128 top_k=6" in log
-    assert "block_shape=[128, 128]" in log
-    assert "use_fp8_w8a8=True" in log
-    assert "filter_expert=True" in log
 
 
 def test_hash_topk_musa_fallback_matches_dispatch_log_shapes(monkeypatch) -> None:

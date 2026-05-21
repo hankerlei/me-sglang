@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from ..kernels.compress_kernels import _tilelang_compress_forward_ratio128_decode_flat_kernel, _tilelang_compress_forward_ratio128_decode_flat_parallel_kernel, _tilelang_compress_forward_ratio128_decode_kernel, _tilelang_compress_forward_ratio128_decode_parallel_kernel, _tilelang_compress_forward_ratio4_decode_flat_kernel, _tilelang_compress_forward_ratio4_decode_kernel, _tilelang_compress_forward_ratio4_decode_page_kernel, _tilelang_compress_prefill_zero_kernel, _tilelang_compress_ratio128_prefill_reduce_kernel, _tilelang_compress_ratio128_prefill_reduce_parallel_kernel, _tilelang_compress_ratio128_prefill_write_kernel, _tilelang_compress_ratio128_prefill_write_vec4_kernel, _tilelang_compress_ratio4_prefill_flat_reduce_kernel, _tilelang_compress_ratio4_prefill_flat_write_kernel, _tilelang_compress_ratio4_prefill_flat_write_vec4_kernel, _tilelang_compress_ratio4_prefill_page_reduce_kernel, _tilelang_compress_ratio4_prefill_page_write_kernel, _tilelang_compress_ratio4_prefill_page_write_vec4_kernel, _tilelang_compress_ratio4_prefill_reduce_kernel, _tilelang_compress_ratio4_prefill_write_kernel, _tilelang_compress_ratio4_prefill_write_vec4_kernel
-from .ops_common import dsv4_prefill_dump, _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor, _is_musa_tensor, _musa_graph_capture_enabled
+from .ops_common import _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor, _is_musa_tensor, _musa_graph_capture_enabled
 
 _MetadataPlan = Union[torch.Tensor, tuple[int, torch.Tensor], object]
 
@@ -1122,19 +1122,6 @@ def compress_forward_musa(
                 )
             if ape.shape != (128, head_dim):
                 raise ValueError(f"DeepSeekV4 MUSA c128 prefill expects ape shape {(128, head_dim)}, got {tuple(ape.shape)}")
-        dsv4_prefill_dump(
-            "compress_forward_prefill_input",
-            kv_score_buffer=kv_score_buffer,
-            kv_score_input=kv_score_input,
-            ape=ape,
-            indices=indices,
-            extra_data=extra_data,
-            out=out,
-            compress_plan=compress_plan,
-            write_plan=write_plan,
-            head_dim=head_dim,
-            compress_ratio=compress_ratio,
-        )
         if compress_ratio == 4:
             if _try_tilelang_compress_forward_ratio4_prefill_musa(
                 kv_score_buffer,
@@ -1147,13 +1134,6 @@ def compress_forward_musa(
                 out,
                 head_dim,
             ):
-                dsv4_prefill_dump(
-                    "compress_forward_prefill_tilelang_output",
-                    out=out,
-                    head_dim=head_dim,
-                    compress_ratio=compress_ratio,
-                    path="ratio4",
-                )
                 return out
         elif _try_tilelang_compress_forward_ratio128_prefill_musa(
             kv_score_buffer,
@@ -1166,13 +1146,6 @@ def compress_forward_musa(
             out,
             head_dim,
         ):
-            dsv4_prefill_dump(
-                "compress_forward_prefill_tilelang_output",
-                out=out,
-                head_dim=head_dim,
-                compress_ratio=compress_ratio,
-                path="ratio128",
-            )
             return out
         if (
             _is_musa_tensor(kv_score_buffer)
@@ -1207,13 +1180,6 @@ def compress_forward_musa(
                 out,
                 head_dim,
             )
-            dsv4_prefill_dump(
-                "compress_forward_prefill_fallback_output",
-                out=result,
-                head_dim=head_dim,
-                compress_ratio=compress_ratio,
-                path="ratio4",
-            )
             return result
         result = _compress_forward_ratio128_prefill(
             kv_score_buffer,
@@ -1225,13 +1191,6 @@ def compress_forward_musa(
             extra_data,
             out,
             head_dim,
-        )
-        dsv4_prefill_dump(
-            "compress_forward_prefill_fallback_output",
-            out=result,
-            head_dim=head_dim,
-            compress_ratio=compress_ratio,
-            path="ratio128",
         )
         return result
     if plan is None or not hasattr(plan, "seq_lens"):
@@ -1283,19 +1242,6 @@ def compress_forward_musa(
             out,
             head_dim,
         )
-    dsv4_prefill_dump(
-        "compress_forward_decode_ratio128_input",
-        kv_score_buffer=kv_score_buffer,
-        kv_score_input=kv_score_input,
-        ape=ape,
-        indices=indices,
-        seq_lens=seq_lens,
-        extra_data=extra_data,
-        out=out,
-        head_dim=head_dim,
-        compress_ratio=compress_ratio,
-        plan_type=type(plan).__name__,
-    )
     tilelang_ok, tilelang_failure = _try_tilelang_compress_forward_ratio128_decode_musa(
         kv_score_buffer,
         kv_score_input,
@@ -1309,20 +1255,6 @@ def compress_forward_musa(
         return out
     if _has_musa_compress_decode_input(kv_score_buffer, kv_score_input, ape, indices, seq_lens, extra_data, out):
         if _musa_graph_capture_enabled():
-            dsv4_prefill_dump(
-                "compress_forward_decode_ratio128_tilelang_miss",
-                kv_score_buffer=kv_score_buffer,
-                kv_score_input=kv_score_input,
-                ape=ape,
-                indices=indices,
-                seq_lens=seq_lens,
-                extra_data=extra_data,
-                out=out,
-                head_dim=head_dim,
-                compress_ratio=compress_ratio,
-                plan_type=type(plan).__name__,
-                tilelang_failure=tilelang_failure,
-            )
             # TODO(dsv4-musa): capture production metadata for ratio128 decode and replace this with a real path.
             raise NotImplementedError(
                 "DeepSeekV4 MUSA compress_forward ratio128 decode has no torch fallback during graph capture: "
