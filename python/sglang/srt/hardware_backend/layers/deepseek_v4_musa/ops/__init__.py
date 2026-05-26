@@ -9,6 +9,7 @@ from . import (
     hisparse_ops,
     mhc_ops,
     mhc_prenorm_ops,
+    moe_prefill_ops,
     norm_rope_ops,
     routing_ops,
     swiglu_quant_ops,
@@ -37,6 +38,7 @@ _DOMAIN_MODULES = [
     mhc_ops,
     mhc_prenorm_ops,
     wo_a_ops,
+    moe_prefill_ops,
 ]
 
 for _module in _DOMAIN_MODULES:

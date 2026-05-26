@@ -62,6 +62,7 @@ _DEEPGEMM_ON_H20 = get_bool_env_var("SGLANG_DEEPGEMM_ON_H20")
 # TileKernels fused SwiGLU+quant wins on prefill-sized M; decode small-M stays
 # on the existing split path until a subwarp-per-group TileKernels kernel exists.
 _TILEKERNELS_SWIGLU_QUANT_MIN_ROWS = 1024
+_DSV4_MUSA_COMPACT_MOE_MIN_TOKENS = 8192
 
 
 def _debug_tilekernels_swiglu_quant_miss_musa(reason: str) -> None:
@@ -74,7 +75,7 @@ def _try_tilekernels_swiglu_quant_musa(
     group_size: int,
     swiglu_limit: Optional[float],
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_SWIGLU_QUANT.get()):
+    if not (_is_musa and envs.SGLANG_DSV4_MUSA_MOE_EXPERIMENTAL.get()):
         _debug_tilekernels_swiglu_quant_miss_musa("disabled_or_non_musa")
         return None
     if gateup_output.dim() != 2:
@@ -143,6 +144,37 @@ def _try_tilekernels_swiglu_quant_musa(
         )
         return None
     return quantized, scale.to(torch.float32)
+
+
+def _should_use_dsv4_musa_compact_prefill_deepgemm(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    quant_info: DeepGemmMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> bool:
+    if not (
+        _is_musa
+        and quant_info.use_fp8
+        and envs.SGLANG_DSV4_MUSA_MOE_EXPERIMENTAL.get()
+        and hidden_states.dim() == 2
+        and hidden_states.shape[0] >= _DSV4_MUSA_COMPACT_MOE_MIN_TOKENS
+        and topk_ids.numel() > 0
+    ):
+        return False
+
+    from sglang.srt.layers.moe.ep_moe.kernels import (
+        select_moe_ep_deepgemm_compact_fixed_bucket_rows_musa,
+    )
+
+    return (
+        select_moe_ep_deepgemm_compact_fixed_bucket_rows_musa(
+            int(hidden_states.shape[0]),
+            int(runner_config.num_local_experts),
+            int(runner_config.top_k),
+            deep_gemm_wrapper.DEEPGEMM_BLOCK_M,
+        )
+        is not None
+    )
 
 
 # TODO(kaixih@nvidia): ideally we should merge this logic into
@@ -681,13 +713,23 @@ def pre_permute_standard_to_deep_gemm(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> DeepGemmRunnerInput:
-    from sglang.srt.layers.moe.ep_moe.kernels import moe_ep_deepgemm_preprocess
-
     hidden_states, topk_output = (
         dispatch_output.hidden_states,
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+
+    if _should_use_dsv4_musa_compact_prefill_deepgemm(
+        hidden_states, topk_ids, quant_info, runner_config
+    ):
+        return _pre_permute_standard_to_deep_gemm_compact_musa(
+            dispatch_output,
+            quant_info,
+            runner_config,
+            running_state,
+        )
+
+    from sglang.srt.layers.moe.ep_moe.kernels import moe_ep_deepgemm_preprocess
 
     hidden_states_shape = hidden_states.shape
     hidden_states_dtype = hidden_states.dtype
@@ -726,6 +768,55 @@ def pre_permute_standard_to_deep_gemm(
     )
 
 
+def _pre_permute_standard_to_deep_gemm_compact_musa(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: DeepGemmMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    running_state: dict,
+) -> DeepGemmRunnerInput:
+    from sglang.srt.layers.moe.ep_moe.kernels import (
+        moe_ep_deepgemm_compact_preprocess_musa,
+    )
+
+    hidden_states, topk_output = (
+        dispatch_output.hidden_states,
+        dispatch_output.topk_output,
+    )
+    topk_weights, topk_ids, _ = topk_output
+
+    hidden_states_shape = hidden_states.shape
+    hidden_states_dtype = hidden_states.dtype
+    hidden_states_device = hidden_states.device
+    hidden_states_ref = hidden_states
+
+    src2dst, input_tensor, input_tensor_scale, m_indices, all_tokens = (
+        moe_ep_deepgemm_compact_preprocess_musa(
+            topk_ids,
+            runner_config.num_local_experts,
+            hidden_states,
+            runner_config.top_k,
+            quant_info.block_shape,
+        )
+    )
+
+    dispose_tensor(hidden_states_ref)
+
+    running_state["topk_ids"] = topk_ids
+    running_state["topk_weights"] = topk_weights
+    running_state["hidden_states_shape"] = hidden_states_shape
+    running_state["hidden_states_dtype"] = hidden_states_dtype
+    running_state["hidden_states_device"] = hidden_states_device
+    running_state["src2dst"] = src2dst
+    running_state["all_tokens"] = all_tokens
+
+    return DeepGemmRunnerInput(
+        hidden_states=input_tensor,
+        hidden_states_scale=input_tensor_scale,
+        use_masked_gemm=False,
+        m_indices=m_indices,
+    )
+
+
 @register_post_permute("deep_gemm", "standard")
 def post_permute_deep_gemm_to_standard(
     runner_output: DeepGemmRunnerOutput,
@@ -746,16 +837,34 @@ def post_permute_deep_gemm_to_standard(
     output = torch.empty(
         hidden_states_shape, dtype=hidden_states_dtype, device=hidden_states_device
     )
-    post_reorder_triton_kernel[(hidden_states_shape[0],)](
-        runner_output.hidden_states,
-        output,
-        src2dst,
-        topk_ids,
-        topk_weights,
-        runner_config.top_k,
-        hidden_states_shape[1],
-        BLOCK_SIZE=512,
-    )
+    used_tilelang_post = False
+    try:
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.moe_prefill_ops import (
+            try_moe_post_combine_tilelang_musa,
+        )
+
+        used_tilelang_post = try_moe_post_combine_tilelang_musa(
+            runner_output.hidden_states,
+            output,
+            src2dst,
+            topk_ids,
+            topk_weights,
+            runner_config.top_k,
+        )
+    except Exception:
+        used_tilelang_post = False
+
+    if not used_tilelang_post:
+        post_reorder_triton_kernel[(hidden_states_shape[0],)](
+            runner_output.hidden_states,
+            output,
+            src2dst,
+            topk_ids,
+            topk_weights,
+            runner_config.top_k,
+            hidden_states_shape[1],
+            BLOCK_SIZE=512,
+        )
 
     dispose_tensor(runner_output.hidden_states)
 
