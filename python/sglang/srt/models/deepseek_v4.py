@@ -41,6 +41,7 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.dsv4_hc_head_tp import hc_head_forward, setup_dsv4_hc_head_params
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -939,14 +940,9 @@ class DeepseekV4Model(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.gemm_output_zero_allocator_size = 0
         self.hc_eps = config.hc_eps
-        self.hc_mult = hc_mult = config.hc_mult
+        self.hc_mult = config.hc_mult
         self.norm_eps = config.rms_norm_eps
-        hc_dim = hc_mult * config.hidden_size
-        self.hc_head_fn = nn.Parameter(
-            torch.empty(hc_mult, hc_dim, dtype=torch.float32)
-        )
-        self.hc_head_base = nn.Parameter(torch.empty(hc_mult, dtype=torch.float32))
-        self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
+        setup_dsv4_hc_head_params(self, config)
 
         self.nsa_enable_prefill_cp = is_nsa_enable_prefill_cp()
         if self.nsa_enable_prefill_cp:
@@ -959,44 +955,17 @@ class DeepseekV4Model(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ):
-        shape, dtype = x.size(), x.dtype
-        if envs.SGLANG_OPT_HC_HEAD_TILELANG.get():
-            from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops import (
-                try_hc_head_tilelang,
-            )
-
-            y = try_hc_head_tilelang(
-                x, hc_fn, hc_scale, hc_base, self.norm_eps, self.hc_eps
-            )
-            if y is not None:
-                return y.to(dtype)
-
-        if x.numel() > 0:
-            from sglang.srt.layers.mhc_head import fused_hc_head
-
-            return fused_hc_head(
-                x.contiguous(),
-                hc_fn,
-                hc_scale,
-                hc_base,
-                norm_eps=self.norm_eps,
-                hc_eps=self.hc_eps,
-            )
-        x = x.flatten(1).float()
-        rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = None
-        if envs.SGLANG_OPT_HC_HEAD_TILELANG.get():
-            from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops import (
-                try_hc_head_linear_tilelang,
-            )
-
-            mixes = try_hc_head_linear_tilelang(x, hc_fn)
-        if mixes is None:
-            mixes = F.linear(x, hc_fn)
-        mixes = mixes * rsqrt
-        pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
-        return y.to(dtype)
+        return hc_head_forward(
+            self,
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            use_fused=True,
+            use_tilelang=True,
+        )
 
     def forward(
         self,
