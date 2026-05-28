@@ -103,6 +103,28 @@ _PROD_COMPRESS_SHAPES_B16_I128_O128 = [
     pytest.param("ratio128_prefill", 128, "prefill", 183296, 512, 16, id="ratio128-prefill"),
 ]
 
+def _require_real_tilelang_musa_test() -> None:
+    if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
+        pytest.skip(
+            "set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 "
+            "to run real TileLang MUSA kernel validation"
+        )
+    pytest.importorskip("tilelang")
+
+def _assert_repeat_exact(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+    if torch.equal(actual, expected):
+        return
+    mismatch_count = int((actual != expected).sum().item())
+    if actual.dtype.is_floating_point:
+        max_abs_diff = float((actual.float() - expected.float()).abs().max().item())
+        detail = f", max_abs_diff={max_abs_diff:.6g}"
+    else:
+        detail = ""
+    pytest.fail(
+        f"{name} is not repeat-deterministic: "
+        f"mismatch_count={mismatch_count}/{actual.numel()}{detail}"
+    )
+
 def _pack_prefill_rows(rows: list[tuple[int, int, int, int]]) -> torch.Tensor:
     if not rows:
         return torch.empty((0, 16), dtype=torch.uint8)
@@ -1175,6 +1197,214 @@ def test_compress_forward_musa_decode_shape_matrix_matches_reference(
             refs[row] = _compress_ref(window[:, 0, :], window[:, 1, :], ape)
     torch.testing.assert_close(got, refs, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(kv_score_buffer, ref_buffer, rtol=0, atol=0)
+
+def _run_compress_decode_tilelang(
+    compress_ratio: int,
+    kv_score_buffer: torch.Tensor,
+    kv_score_input: torch.Tensor,
+    ape: torch.Tensor,
+    indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    head_dim: int,
+) -> torch.Tensor:
+    out = torch.empty((kv_score_input.shape[0], head_dim), device=kv_score_input.device, dtype=torch.float32)
+    if compress_ratio == 4:
+        ok, failure = MUSA_OPS._try_tilelang_compress_forward_ratio4_decode_musa(
+            kv_score_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            seq_lens,
+            None,
+            out,
+            head_dim,
+        )
+    else:
+        ok, failure = MUSA_OPS._try_tilelang_compress_forward_ratio128_decode_musa(
+            kv_score_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            seq_lens,
+            out,
+            head_dim,
+        )
+    assert ok, failure
+    torch.musa.synchronize()
+    return out
+
+@pytest.mark.parametrize("compress_ratio", [4, 128])
+@pytest.mark.parametrize("num_tokens", [1, 65])
+def test_compress_forward_musa_decode_real_tilelang_is_repeat_deterministic_on_musa(
+    compress_ratio: int,
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    head_dim = 128
+    ring_size = 8 if compress_ratio == 4 else 128
+    width = head_dim * (4 if compress_ratio == 4 else 2)
+    torch.manual_seed(20262925 + compress_ratio + num_tokens)
+    kv_score_buffer = torch.randn((num_tokens, ring_size, width), device=device, dtype=torch.float32)
+    kv_score_input = torch.randn((num_tokens, width), device=device, dtype=torch.float32)
+    ape = torch.randn((ring_size, head_dim), device=device, dtype=torch.float32)
+    indices = torch.arange(num_tokens, device=device, dtype=torch.int32)
+    seq_lens = torch.full((num_tokens,), compress_ratio, device=device, dtype=torch.int32)
+
+    expected_buffer = kv_score_buffer.clone()
+    expected = _run_compress_decode_tilelang(
+        compress_ratio,
+        expected_buffer,
+        kv_score_input,
+        ape,
+        indices,
+        seq_lens,
+        head_dim,
+    )
+    for repeat_idx in range(10):
+        actual_buffer = kv_score_buffer.clone()
+        actual = _run_compress_decode_tilelang(
+            compress_ratio,
+            actual_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            seq_lens,
+            head_dim,
+        )
+        _assert_repeat_exact(
+            f"compress_decode out repeat={repeat_idx}, ratio={compress_ratio}, num_tokens={num_tokens}",
+            actual,
+            expected,
+        )
+        _assert_repeat_exact(
+            f"compress_decode buffer repeat={repeat_idx}, ratio={compress_ratio}, num_tokens={num_tokens}",
+            actual_buffer,
+            expected_buffer,
+        )
+
+@pytest.mark.parametrize("compress_ratio", [4, 128])
+@pytest.mark.parametrize("num_tokens", [3, 65])
+def test_compress_forward_musa_decode_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    compress_ratio: int,
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    head_dim = 128
+    ring_size = 8 if compress_ratio == 4 else 128
+    width = head_dim * (4 if compress_ratio == 4 else 2)
+    torch.manual_seed(20263025 + compress_ratio + num_tokens)
+    probe_buffer = torch.randn((1, ring_size, width), device=device, dtype=torch.float32)
+    probe_input = torch.randn((1, width), device=device, dtype=torch.float32)
+    ape = torch.randn((ring_size, head_dim), device=device, dtype=torch.float32)
+
+    expected_buffer = probe_buffer.clone()
+    expected = _run_compress_decode_tilelang(
+        compress_ratio,
+        expected_buffer,
+        probe_input,
+        ape,
+        torch.tensor([0], device=device, dtype=torch.int32),
+        torch.tensor([compress_ratio], device=device, dtype=torch.int32),
+        head_dim,
+    )
+
+    kv_score_buffer = torch.randn((num_tokens, ring_size, width), device=device, dtype=torch.float32)
+    kv_score_input = torch.randn((num_tokens, width), device=device, dtype=torch.float32)
+    indices = torch.arange(num_tokens, device=device, dtype=torch.int32)
+    seq_lens = torch.full((num_tokens,), compress_ratio, device=device, dtype=torch.int32)
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        kv_score_buffer[pos].copy_(probe_buffer[0])
+        kv_score_input[pos].copy_(probe_input[0])
+
+    actual = _run_compress_decode_tilelang(
+        compress_ratio,
+        kv_score_buffer,
+        kv_score_input,
+        ape,
+        indices,
+        seq_lens,
+        head_dim,
+    )
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"compress_decode out ratio={compress_ratio}, num_tokens={num_tokens}, pos={pos}",
+            actual[pos],
+            expected[0],
+        )
+        _assert_repeat_exact(
+            f"compress_decode buffer ratio={compress_ratio}, num_tokens={num_tokens}, pos={pos}",
+            kv_score_buffer[pos],
+            expected_buffer[0],
+        )
+
+@pytest.mark.parametrize("compress_ratio", [4, 128])
+def test_compress_forward_musa_prefill_real_tilelang_is_repeat_deterministic_on_musa(
+    compress_ratio: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    head_dim = 128
+    batch_size = 2
+    extend_len = 8 if compress_ratio == 4 else 128
+    ring_size = 8 if compress_ratio == 4 else 128
+    width = head_dim * (4 if compress_ratio == 4 else 2)
+    torch.manual_seed(20263125 + compress_ratio)
+    kv_score_buffer = torch.randn((batch_size, ring_size, width), device=device, dtype=torch.float32)
+    kv_score_input = torch.randn((batch_size * extend_len, width), device=device, dtype=torch.float32)
+    ape = torch.randn((ring_size, head_dim), device=device, dtype=torch.float32)
+    indices = torch.arange(batch_size, device=device, dtype=torch.int32)
+    plan_cpu = _prod_compress_prefill_plan(compress_ratio, batch_size, extend_len)
+    compress_plan = plan_cpu.compress_plan.to(device=device)
+    write_plan = plan_cpu.write_plan.to(device=device)
+
+    def run_once(buffer: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((kv_score_input.shape[0], head_dim), device=device, dtype=torch.float32)
+        if compress_ratio == 4:
+            ok = MUSA_OPS._try_tilelang_compress_forward_ratio4_prefill_musa(
+                buffer,
+                kv_score_input,
+                ape,
+                indices,
+                compress_plan,
+                write_plan,
+                None,
+                out,
+                head_dim,
+            )
+        else:
+            ok = MUSA_OPS._try_tilelang_compress_forward_ratio128_prefill_musa(
+                buffer,
+                kv_score_input,
+                ape,
+                indices,
+                compress_plan,
+                write_plan,
+                None,
+                out,
+                head_dim,
+            )
+        assert ok
+        torch.musa.synchronize()
+        return out
+
+    expected_buffer = kv_score_buffer.clone()
+    expected = run_once(expected_buffer)
+    for repeat_idx in range(10):
+        actual_buffer = kv_score_buffer.clone()
+        actual = run_once(actual_buffer)
+        _assert_repeat_exact(
+            f"compress_prefill out repeat={repeat_idx}, ratio={compress_ratio}",
+            actual,
+            expected,
+        )
+        _assert_repeat_exact(
+            f"compress_prefill buffer repeat={repeat_idx}, ratio={compress_ratio}",
+            actual_buffer,
+            expected_buffer,
+        )
 
 @pytest.mark.parametrize(
     ("name", "compress_ratio", "mode", "buffer_rows", "head_dim", "batch_size"),

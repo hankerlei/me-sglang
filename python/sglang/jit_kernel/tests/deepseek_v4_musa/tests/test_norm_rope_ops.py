@@ -85,6 +85,28 @@ get_paged_mqa_logits_metadata_musa = MUSA_OPS.get_paged_mqa_logits_metadata_musa
 
 rmsnorm_self_musa = MUSA_OPS.rmsnorm_self_musa
 
+def _require_real_tilelang_musa_test() -> None:
+    if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
+        pytest.skip(
+            "set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 "
+            "to run real TileLang MUSA kernel validation"
+        )
+    pytest.importorskip("tilelang")
+
+def _assert_repeat_exact(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+    if torch.equal(actual, expected):
+        return
+    mismatch_count = int((actual != expected).sum().item())
+    if actual.dtype.is_floating_point:
+        max_abs_diff = float((actual.float() - expected.float()).abs().max().item())
+        detail = f", max_abs_diff={max_abs_diff:.6g}"
+    else:
+        detail = ""
+    pytest.fail(
+        f"{name} is not repeat-deterministic: "
+        f"mismatch_count={mismatch_count}/{actual.numel()}{detail}"
+    )
+
 @dataclass
 class _DecodePlan:
     seq_lens: torch.Tensor
@@ -365,6 +387,57 @@ def test_rmsnorm_self_musa_real_tilelang_handles_strided_rows_on_musa() -> None:
     ref = (q.float() * torch.rsqrt(q.float().pow(2).mean(dim=-1, keepdim=True) + 1e-5)).to(q.dtype)
     torch.testing.assert_close(got.cpu(), ref.cpu())
 
+@pytest.mark.parametrize("num_tokens", [1, 32, 65])
+def test_rmsnorm_self_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20262025 + num_tokens)
+    q = torch.randn((num_tokens, 128), device=device, dtype=torch.bfloat16)
+
+    expected = MUSA_OPS._try_tilelang_rmsnorm_self_musa(q, 1e-5)
+    assert expected is not None
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = MUSA_OPS._try_tilelang_rmsnorm_self_musa(q, 1e-5)
+        assert actual is not None
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"rmsnorm_self repeat={repeat_idx}, num_tokens={num_tokens}",
+            actual,
+            expected,
+        )
+
+@pytest.mark.parametrize("num_tokens", [32, 65])
+def test_rmsnorm_self_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20262125 + num_tokens)
+    probe = torch.randn((128,), device=device, dtype=torch.bfloat16)
+
+    baseline = MUSA_OPS._try_tilelang_rmsnorm_self_musa(probe.view(1, 128), 1e-5)
+    assert baseline is not None
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+
+    q = torch.randn((num_tokens, 128), device=device, dtype=torch.bfloat16)
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        q[pos].copy_(probe)
+
+    actual = MUSA_OPS._try_tilelang_rmsnorm_self_musa(q, 1e-5)
+    assert actual is not None
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"rmsnorm_self num_tokens={num_tokens}, pos={pos}",
+            actual[pos],
+            expected,
+        )
+
 def test_fused_rope_musa_matches_complex_reference() -> None:
     q = torch.tensor([[[1.0, 2.0, 3.0, 4.0]]], dtype=torch.bfloat16)
     freqs = torch.tensor([[1.0 + 0.0j, 0.0 + 1.0j]], dtype=torch.complex64)
@@ -459,6 +532,82 @@ def test_fused_rope_musa_real_tilelang_path_matches_reference_on_musa() -> None:
     expected_freqs = freqs.cpu()[positions.cpu()].unsqueeze(1)
     expected = torch.view_as_real(expected_complex * expected_freqs).flatten(-2).to(q.dtype)
     torch.testing.assert_close(got.cpu(), expected)
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_fused_rope_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    dtype: torch.dtype,
+    inverse: bool,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    num_tokens = 3
+    rope_dim = 64
+    torch.manual_seed(20262225 + int(inverse) + (0 if dtype == torch.float32 else 100))
+    q = torch.randn((num_tokens, 2, rope_dim), device=device, dtype=dtype)
+    freqs = torch.polar(
+        torch.ones((32, rope_dim // 2), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.25, steps=32 * (rope_dim // 2), device=device, dtype=torch.float32).reshape(
+            32, rope_dim // 2
+        ),
+    )
+    positions = torch.tensor([3, 7, 11], device=device, dtype=torch.int32)
+
+    expected = q.clone()
+    assert MUSA_OPS._try_tilelang_rope_inplace_musa(expected, freqs, positions, inverse=inverse)
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = q.clone()
+        assert MUSA_OPS._try_tilelang_rope_inplace_musa(actual, freqs, positions, inverse=inverse)
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"rope repeat={repeat_idx}, dtype={dtype}, inverse={inverse}",
+            actual,
+            expected,
+        )
+
+@pytest.mark.parametrize("num_tokens", [1, 3, 17])
+def test_fused_rope_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    rope_dim = 64
+    probe_position = 13
+    torch.manual_seed(20262325 + num_tokens)
+    probe = torch.randn((2, rope_dim), device=device, dtype=torch.bfloat16)
+    freqs = torch.polar(
+        torch.ones((64, rope_dim // 2), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.31, steps=64 * (rope_dim // 2), device=device, dtype=torch.float32).reshape(
+            64, rope_dim // 2
+        ),
+    )
+
+    baseline = probe.view(1, 2, rope_dim).clone()
+    assert MUSA_OPS._try_tilelang_rope_inplace_musa(
+        baseline,
+        freqs,
+        torch.tensor([probe_position], device=device, dtype=torch.int32),
+        inverse=False,
+    )
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+
+    q = torch.randn((num_tokens, 2, rope_dim), device=device, dtype=torch.bfloat16)
+    positions = torch.arange(num_tokens, device=device, dtype=torch.int32) + 1
+    probe_positions = sorted({0, min(5, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        q[pos].copy_(probe)
+        positions[pos] = probe_position
+
+    assert MUSA_OPS._try_tilelang_rope_inplace_musa(q, freqs, positions, inverse=False)
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"rope num_tokens={num_tokens}, pos={pos}",
+            q[pos],
+            expected,
+        )
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("positions_dtype", [torch.int32, torch.int64])
@@ -566,6 +715,97 @@ def test_hadamard128_musa_real_tilelang_matches_reference_on_musa(
     expected = _hadamard_reference(x.cpu(), 128.0 ** -0.5)
     rtol, atol = (1e-4, 1e-4) if dtype == torch.float32 else (2e-2, 2e-2)
     torch.testing.assert_close(got.cpu(), expected, rtol=rtol, atol=atol)
+
+@pytest.mark.parametrize("threads", [16, 32])
+def test_hadamard128_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    threads: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20262425 + threads)
+    x = torch.randn((17, 128), device=device, dtype=torch.bfloat16)
+
+    expected = x.clone()
+    ok, reason = MUSA_OPS._try_tilelang_hadamard128_inplace_musa(expected, threads=threads)
+    assert ok, reason
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = x.clone()
+        ok, reason = MUSA_OPS._try_tilelang_hadamard128_inplace_musa(actual, threads=threads)
+        assert ok, reason
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"hadamard128 repeat={repeat_idx}, threads={threads}",
+            actual,
+            expected,
+        )
+
+def test_hadamard128_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa() -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20262525)
+    probe = torch.randn((128,), device=device, dtype=torch.bfloat16)
+
+    baseline = probe.view(1, 128).clone()
+    ok, reason = MUSA_OPS._try_tilelang_hadamard128_inplace_musa(baseline, threads=16)
+    assert ok, reason
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+
+    x = torch.randn((65, 128), device=device, dtype=torch.bfloat16)
+    probe_positions = [0, 17, 64]
+    for pos in probe_positions:
+        x[pos].copy_(probe)
+
+    ok, reason = MUSA_OPS._try_tilelang_hadamard128_inplace_musa(x, threads=16)
+    assert ok, reason
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(f"hadamard128 pos={pos}", x[pos], expected)
+
+@pytest.mark.parametrize("num_tokens", [16, 128])
+def test_fused_rope_hadamard_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    num_heads = 64
+    torch.manual_seed(20262625 + num_tokens)
+    q = torch.randn((num_tokens, num_heads, 128), device=device, dtype=torch.bfloat16)
+    freqs = torch.polar(
+        torch.ones((num_tokens + 8, 32), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.19, steps=(num_tokens + 8) * 32, device=device, dtype=torch.float32).reshape(
+            num_tokens + 8, 32
+        ),
+    )
+    positions = torch.arange(num_tokens, device=device, dtype=torch.int32)
+
+    expected = q.clone()
+    ok, reason = MUSA_OPS._try_tilelang_rope_hadamard_inplace_musa(
+        expected,
+        freqs,
+        positions,
+        heads_per_block=1 if num_tokens < 128 else 4,
+        pingpong=False,
+    )
+    assert ok, reason
+    torch.musa.synchronize()
+    for repeat_idx in range(10):
+        actual = q.clone()
+        ok, reason = MUSA_OPS._try_tilelang_rope_hadamard_inplace_musa(
+            actual,
+            freqs,
+            positions,
+            heads_per_block=1 if num_tokens < 128 else 4,
+            pingpong=False,
+        )
+        assert ok, reason
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"rope_hadamard repeat={repeat_idx}, num_tokens={num_tokens}",
+            actual,
+            expected,
+        )
 
 def test_fused_rope_musa_real_tilelang_handles_production_tail_views_on_musa() -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
@@ -1114,6 +1354,102 @@ def test_fused_norm_rope_inplace_musa_real_tilelang_path_matches_reference_on_mu
     expected = _fused_norm_rope_ref(kv.cpu(), weight.cpu(), 1e-5, freqs.cpu(), positions.cpu())
     torch.testing.assert_close(got.cpu(), expected)
 
+@pytest.mark.parametrize("hidden_size", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fused_norm_rope_inplace_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    hidden_size: int,
+    dtype: torch.dtype,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    num_tokens = 17
+    torch.manual_seed(20262725 + hidden_size + (0 if dtype == torch.float32 else 1000))
+    kv = torch.randn((num_tokens, hidden_size), device=device, dtype=dtype)
+    weight = torch.linspace(0.75, 1.25, steps=hidden_size, device=device, dtype=torch.float32).to(dtype)
+    freqs = torch.polar(
+        torch.ones((64, 32), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.17, steps=64 * 32, device=device, dtype=torch.float32).reshape(64, 32),
+    )
+    positions = torch.arange(num_tokens, device=device, dtype=torch.int32) + 3
+
+    expected = kv.clone()
+    ok, reason = MUSA_OPS._try_tilelang_fused_norm_rope_inplace_musa(
+        expected,
+        weight,
+        1e-5,
+        freqs,
+        positions,
+    )
+    assert ok, reason
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = kv.clone()
+        ok, reason = MUSA_OPS._try_tilelang_fused_norm_rope_inplace_musa(
+            actual,
+            weight,
+            1e-5,
+            freqs,
+            positions,
+        )
+        assert ok, reason
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"fused_norm_rope repeat={repeat_idx}, hidden_size={hidden_size}, dtype={dtype}",
+            actual,
+            expected,
+        )
+
+@pytest.mark.parametrize("num_tokens", [1, 32, 65])
+def test_fused_norm_rope_inplace_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    hidden_size = 128
+    probe_position = 19
+    torch.manual_seed(20262825 + num_tokens)
+    probe = torch.randn((hidden_size,), device=device, dtype=torch.bfloat16)
+    weight = torch.linspace(0.75, 1.25, steps=hidden_size, device=device, dtype=torch.bfloat16)
+    freqs = torch.polar(
+        torch.ones((64, 32), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.23, steps=64 * 32, device=device, dtype=torch.float32).reshape(64, 32),
+    )
+
+    baseline = probe.view(1, hidden_size).clone()
+    ok, reason = MUSA_OPS._try_tilelang_fused_norm_rope_inplace_musa(
+        baseline,
+        weight,
+        1e-5,
+        freqs,
+        torch.tensor([probe_position], device=device, dtype=torch.int32),
+    )
+    assert ok, reason
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+
+    kv = torch.randn((num_tokens, hidden_size), device=device, dtype=torch.bfloat16)
+    positions = torch.arange(num_tokens, device=device, dtype=torch.int32) + 1
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        kv[pos].copy_(probe)
+        positions[pos] = probe_position
+
+    ok, reason = MUSA_OPS._try_tilelang_fused_norm_rope_inplace_musa(
+        kv,
+        weight,
+        1e-5,
+        freqs,
+        positions,
+    )
+    assert ok, reason
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"fused_norm_rope num_tokens={num_tokens}, pos={pos}",
+            kv[pos],
+            expected,
+        )
+
 def test_fused_norm_rope_inplace_musa_real_tilelang_handles_size_one_strided_positions_on_musa() -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
         pytest.skip("set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 to run real TileLang MUSA kernel validation")
@@ -1289,6 +1625,102 @@ def test_compress_fused_norm_rope_inplace_musa_real_tilelang_path_matches_refere
         positions,
     )
     torch.testing.assert_close(got.cpu(), expected)
+
+@pytest.mark.parametrize("hidden_size", [128, 512])
+def test_compress_fused_norm_rope_inplace_musa_real_tilelang_is_repeat_deterministic_on_musa(
+    hidden_size: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20263925 + hidden_size)
+    kv = torch.randn((17, hidden_size), device=device, dtype=torch.float32)
+    weight = torch.linspace(0.75, 1.25, steps=hidden_size, device=device, dtype=torch.float32)
+    freqs = torch.polar(
+        torch.ones((16, 32), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.11, steps=16 * 32, device=device, dtype=torch.float32).reshape(16, 32),
+    )
+    seq_lens = torch.full((17,), 4, device=device, dtype=torch.int32)
+
+    expected = kv.clone()
+    ok, failure = MUSA_OPS._try_tilelang_compress_fused_norm_rope_inplace_musa(
+        expected,
+        weight,
+        1e-5,
+        freqs,
+        seq_lens,
+        4,
+    )
+    assert ok, failure
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = kv.clone()
+        ok, failure = MUSA_OPS._try_tilelang_compress_fused_norm_rope_inplace_musa(
+            actual,
+            weight,
+            1e-5,
+            freqs,
+            seq_lens,
+            4,
+        )
+        assert ok, failure
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"compress_fused_norm_rope repeat={repeat_idx}, hidden_size={hidden_size}",
+            actual,
+            expected,
+        )
+
+@pytest.mark.parametrize("num_tokens", [1, 32, 65])
+def test_compress_fused_norm_rope_inplace_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    hidden_size = 128
+    torch.manual_seed(20264025 + num_tokens)
+    probe = torch.randn((hidden_size,), device=device, dtype=torch.float32)
+    weight = torch.linspace(0.75, 1.25, steps=hidden_size, device=device, dtype=torch.float32)
+    freqs = torch.polar(
+        torch.ones((16, 32), device=device, dtype=torch.float32),
+        torch.linspace(0.0, 0.13, steps=16 * 32, device=device, dtype=torch.float32).reshape(16, 32),
+    )
+
+    baseline = probe.view(1, hidden_size).clone()
+    ok, failure = MUSA_OPS._try_tilelang_compress_fused_norm_rope_inplace_musa(
+        baseline,
+        weight,
+        1e-5,
+        freqs,
+        torch.tensor([4], device=device, dtype=torch.int32),
+        4,
+    )
+    assert ok, failure
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+
+    kv = torch.randn((num_tokens, hidden_size), device=device, dtype=torch.float32)
+    seq_lens = torch.full((num_tokens,), 5, device=device, dtype=torch.int32)
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        kv[pos].copy_(probe)
+        seq_lens[pos] = 4
+
+    ok, failure = MUSA_OPS._try_tilelang_compress_fused_norm_rope_inplace_musa(
+        kv,
+        weight,
+        1e-5,
+        freqs,
+        seq_lens,
+        4,
+    )
+    assert ok, failure
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"compress_fused_norm_rope num_tokens={num_tokens}, pos={pos}",
+            kv[pos],
+            expected,
+        )
 
 def test_compress_fused_norm_rope_inplace_musa_real_tilelang_handles_strided_inputs_on_musa() -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
