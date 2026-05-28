@@ -571,6 +571,8 @@ class Envs:
 
     # Set False when using FP4-to-FP8 converted DeepSeek V4 checkpoint.
     SGLANG_DSV4_FP4_EXPERTS = EnvBool(True)
+    # EAGLE v2 draft extend (DRAFT_EXTEND_V2) cuda graph for DeepseekV4AttnBackend.
+    SGLANG_DSV4_EAGLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
     # Shard hc_head_fn on hc_dim (hc_mult * hidden_size) by --tp at load time (row-TP).
     SGLANG_DSV4_HC_HEAD_TP = EnvBool(False)
     # Default reasoning_effort for dsv4 chat encoder when request doesn't set it.
