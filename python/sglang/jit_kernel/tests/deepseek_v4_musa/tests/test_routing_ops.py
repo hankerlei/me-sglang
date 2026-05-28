@@ -868,6 +868,29 @@ def test_hash_topk_musa_real_tilelang_bfloat16_matches_reference_on_musa() -> No
     torch.testing.assert_close(weights.cpu(), expected_weights.cpu(), rtol=2e-3, atol=2e-3)
 
 
+def _ordered_sqrtsoftplus_topk_ref(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scores = torch.nn.functional.softplus(gating_output).sqrt()
+    choice = scores + correction_bias.unsqueeze(0)
+    work = choice.clone()
+    ids = []
+    weights = []
+    for _ in range(topk):
+        max_values = work.max(dim=-1, keepdim=True).values
+        # Match the fused kernels: repeated max selection, lower expert id wins ties.
+        selected = torch.argmax((work == max_values).to(torch.int32), dim=-1).to(torch.int32)
+        ids.append(selected)
+        weights.append(scores.gather(1, selected.to(torch.int64).view(-1, 1)).squeeze(1))
+        work.scatter_(1, selected.to(torch.int64).view(-1, 1), float("-inf"))
+    topk_ids = torch.stack(ids, dim=1)
+    topk_scores = torch.stack(weights, dim=1).to(torch.float32)
+    topk_weights = topk_scores / topk_scores.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+    return topk_weights, topk_ids
+
+
 def test_moe_fused_gate_musa_real_tilelang_matches_biased_topk_reference() -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
         pytest.skip("set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 to run real TileLang MUSA kernel validation")
@@ -906,6 +929,64 @@ def test_moe_fused_gate_musa_real_tilelang_matches_biased_topk_reference() -> No
     actual_by_id = torch.gather(weights, 1, ids.argsort(dim=-1))
     ref_by_id = torch.gather(expected_weights, 1, expected_ids.argsort(dim=-1))
     torch.testing.assert_close(actual_by_id.cpu(), ref_by_id.cpu(), rtol=1e-4, atol=1e-6)
+
+
+def test_moe_fused_gate_musa_real_tilelang_matches_order_and_tie_break() -> None:
+    if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
+        pytest.skip("set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 to run real TileLang MUSA kernel validation")
+    pytest.importorskip("tilelang")
+    device = get_musa_device()
+    topk = 6
+    num_experts = 256
+    base = torch.linspace(-1.0, 1.0, steps=4 * num_experts, device=device, dtype=torch.float32).reshape(4, num_experts)
+    # Rows 0/1 contain deliberate score ties after bias to guard output order.
+    base[0, 3] = base[0, 7]
+    base[1, 11] = base[1, 13]
+    correction_bias = torch.zeros((num_experts,), device=device, dtype=torch.float32)
+
+    result = MUSA_OPS._try_tilelang_moe_fused_gate_musa(
+        base,
+        correction_bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=None,
+        apply_routed_scaling_factor_on_output=False,
+    )
+    assert result is not None
+    weights, ids = result
+    expected_weights, expected_ids = _ordered_sqrtsoftplus_topk_ref(base, correction_bias, topk)
+    torch.testing.assert_close(ids.cpu(), expected_ids.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(weights.cpu(), expected_weights.cpu(), rtol=1e-4, atol=1e-6)
+
+
+def test_biased_topk_tilelang_musa_miss_fails_closed_in_graph(monkeypatch) -> None:
+    device = get_musa_device()
+    from sglang.srt.hardware_backend.layers.deepseek_v4_musa import ops as dsv4_musa_ops
+    from sglang.srt.layers.moe import topk as topk_module
+
+    monkeypatch.setattr(dsv4_musa_ops, "tilelang_moe_fused_gate_musa", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dsv4_musa_ops, "_musa_graph_capture_enabled", lambda: True)
+
+    hidden_states = torch.empty((2, 4), device=device, dtype=torch.float32)
+    gating_output = torch.empty((2, 8), device=device, dtype=torch.float32)
+    correction_bias = torch.zeros((8,), device=device, dtype=torch.float32)
+
+    with pytest.raises(NotImplementedError, match="during graph capture"):
+        topk_module.biased_topk_tilelang_musa_impl(
+            hidden_states=hidden_states,
+            gating_output=gating_output,
+            correction_bias=correction_bias,
+            topk=2,
+            renormalize=True,
+            scoring_func="sqrtsoftplus",
+            num_fused_shared_experts=0,
+            routed_scaling_factor=None,
+            num_token_non_padded=None,
+            expert_location_dispatch_info=None,
+            apply_routed_scaling_factor_on_output=False,
+        )
 
 
 @pytest.mark.parametrize("topk", [32, 64])

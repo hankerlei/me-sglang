@@ -11,6 +11,7 @@ from ..kernels.cache_kernels import (
     _tilelang_pack_store_flashmla_cache_decode_x4_kernel,
     _tilelang_pack_store_indexer_cache_kernel,
     _tilelang_pack_store_indexer_cache_decode_x4_kernel,
+    _tilelang_pack_store_indexer_cache_prefill_x8_kernel,
     _tilelang_pack_store_flashmla_cache_nv_block_kernel,
     _tilelang_pack_store_flashmla_cache_vector_kernel,
     _tilelang_pack_store_flashmla_cache_c128_kernel,
@@ -18,6 +19,7 @@ from ..kernels.cache_kernels import (
     _tilelang_pack_store_flashmla_cache_c128_page_tile_kernel,
     _tilelang_pack_store_flashmla_cache_vector_x4_remap_kernel,
     _tilelang_pack_store_flashmla_cache_vector_x4_tile_fused_kernel,
+    _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel,
     _tilelang_pack_store_flashmla_cache_warp_col_fused_kernel,
     _tilelang_pack_store_flashmla_cache_warp_token_kernel,
     _tilelang_pack_store_flashmla_cache_warp_col_kernel,
@@ -87,6 +89,7 @@ _FLASHMLA_PACK_IMPLS = (
     | _FLASHMLA_C128_PAGE2_IMPLS
     | _FLASHMLA_WARP_COL_IMPLS
 )
+_FLASHMLA_PREFILL_SUBWARP16_TOKENS_PER_CTA = 8
 _flashmla_x4_auto_disabled_keys = set()
 _flashmla_x4_tile_fused_auto_disabled_keys = set()
 _flashmla_c128_auto_disabled = False
@@ -297,10 +300,26 @@ def _try_tilelang_pack_store_indexer_cache_musa(
     if not indices.is_contiguous():
         return False
     input_storage = input.as_strided((input.untyped_storage().nbytes() // input.element_size(),), (1,), storage_offset=0)
-    # Keep decode coverage for M1..M16. Larger prefill-like shapes stay on the
-    # existing kernel because the x4 structure is tuned for small decode batches.
-    use_decode_x4 = input.shape[0] <= 16 and page_size > 0 and cache.shape[1] % 4 == 0
-    if use_decode_x4:
+    # The x4/x8 paths avoid the shared-memory AllReduce used by the legacy
+    # prefill kernel. Keep decode on x4; use half-warp/token x8 only for
+    # larger prefill rows to avoid decode TPOT regressions.
+    use_vectorized_pack = page_size > 0 and cache.shape[1] % 4 == 0
+    use_prefill_x8 = use_vectorized_pack and input.shape[0] >= 128
+    if use_prefill_x8:
+        kernel = _tilelang_pack_store_indexer_cache_prefill_x8_kernel(
+            input_dtype,
+            cache.shape[1],
+            page_size,
+        )
+        kernel_args = (
+            input_storage,
+            cache,
+            cache.view(torch.uint32),
+            indices,
+            int(input.storage_offset()),
+            int(input.stride(0)),
+        )
+    elif use_vectorized_pack:
         kernel = _tilelang_pack_store_indexer_cache_decode_x4_kernel(
             input_dtype,
             cache.shape[1],
@@ -570,6 +589,43 @@ def _tilelang_pack_store_flashmla_cache_musa(
             f"path=decode_auto_skip reasons={decode_reasons} "
             f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
         )
+    prefill_tokens_per_cta = _FLASHMLA_PREFILL_SUBWARP16_TOKENS_PER_CTA
+    use_prefill_subwarp16 = (
+        pack_impl == "auto"
+        and input.shape[0] >= 128
+        and page_size > 0
+        and cache.shape[1] % 4 == 0
+        and input_dtype in {"bfloat16", "float32"}
+    )
+    if use_prefill_subwarp16:
+        if _flashmla_trace_dispatch_enabled():
+            _flashmla_trace_dispatch(
+                f"path=prefill_subwarp16_x{prefill_tokens_per_cta} "
+                f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
+            )
+        prefill_kernel = _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
+            input_dtype,
+            cache.shape[1],
+            page_size,
+            tokens_per_cta=prefill_tokens_per_cta,
+            full_tiles=(input.shape[0] % prefill_tokens_per_cta == 0),
+        )
+        try:
+            prefill_kernel(
+                input_storage,
+                cache,
+                cache.view(torch.uint32),
+                indices,
+                int(input_base_offset),
+                int(input_row_stride),
+            )
+            return True
+        except Exception as exc:
+            if _flashmla_trace_dispatch_enabled():
+                _flashmla_trace_dispatch(
+                    f"prefill_subwarp16_fallback reason={type(exc).__name__}: {exc}"
+                )
+            pass
     if pack_impl == "warp_token":
         warp_token_kernel = _tilelang_pack_store_flashmla_cache_warp_token_kernel(
             cache.shape[1],

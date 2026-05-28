@@ -120,6 +120,19 @@ fp8_min = -fp8_max
 
 # TileKernels per-token quant is faster once there is enough row-level work,
 # while the SGLang JIT subwarp scheduler remains better for decode tiny-M.
+_MUSA_PREFILL_FP8_QUANT_MIN_GROUPS = 16 * 1024
+
+
+def _musa_prefill_fp8_quant_launch_config(rows: int, hidden: int) -> Tuple[int, int]:
+    # TileKernels uses 128 threads over a larger row tile. For this per-128-group
+    # kernel, the best subwarp packing is shape-sensitive.
+    if hidden <= 2048:
+        return 8, 4
+    if rows <= 4096:
+        return 4, 2
+    return 8, 2
+
+
 def _tilekernels_fp8_quant_min_rows(hidden: int) -> int:
     del hidden
     return 512
@@ -169,6 +182,92 @@ def _try_tilekernels_per_token_cast_musa(
     if quantized.shape != x.shape or scale.shape != expected_scale_shape:
         return None
     return quantized, scale.to(torch.float32)
+
+
+@triton.jit
+def _per_token_group_quant_8bit_multi_group(
+    y_ptr,
+    y_q_ptr,
+    y_s_ptr,
+    total_groups,
+    eps,
+    bit8_min,
+    bit8_max,
+    GROUP_SIZE: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    groups = pid * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    cols = tl.arange(0, GROUP_SIZE)
+    offsets = groups[:, None] * GROUP_SIZE + cols[None, :]
+    mask = groups[:, None] < total_groups
+
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    y_absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
+    y_s = y_absmax / bit8_max
+    y_s_inv = 1.0 / y_s
+    y_s_inv = y_s_inv * (2.0 - y_s * y_s_inv)
+    y_q = tl.clamp(y * y_s_inv[:, None], bit8_min, bit8_max).to(
+        y_q_ptr.dtype.element_ty
+    )
+
+    tl.store(y_q_ptr + offsets, y_q, mask=mask)
+    tl.store(y_s_ptr + groups, y_s, mask=groups < total_groups)
+
+
+def _try_musa_prefill_per_token_group_quant_8bit(
+    x: torch.Tensor,
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    group_size: int,
+    eps: float,
+    bit8_min: float,
+    bit8_max: float,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+    fuse_silu_and_mul: bool = False,
+    masked_m: Optional[torch.Tensor] = None,
+) -> bool:
+    if (
+        not _is_musa
+        or os.environ.get("SGLANG_DISABLE_DSV4_MUSA_PREFILL_FP8_QUANT") == "1"
+        or group_size != 128
+        or column_major_scales
+        or scale_tma_aligned
+        or scale_ue8m0
+        or fuse_silu_and_mul
+        or masked_m is not None
+        or x_s.dtype != torch.float32
+    ):
+        return False
+
+    total_groups = x.numel() // group_size
+    if x_q.numel() != x.numel() or x_s.numel() != total_groups:
+        return False
+
+    if total_groups < _MUSA_PREFILL_FP8_QUANT_MIN_GROUPS:
+        return False
+
+    groups_per_cta, num_warps = _musa_prefill_fp8_quant_launch_config(
+        x.shape[0], x.shape[-1]
+    )
+    _per_token_group_quant_8bit_multi_group[
+        (triton.cdiv(total_groups, groups_per_cta),)
+    ](
+        x,
+        x_q,
+        x_s,
+        total_groups,
+        eps,
+        bit8_min=bit8_min,
+        bit8_max=bit8_max,
+        GROUP_SIZE=group_size,
+        GROUPS_PER_CTA=groups_per_cta,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    return True
 
 
 @register_custom_op(mutates_args=["C"])
@@ -330,6 +429,20 @@ def _per_token_group_quant_8bit_raw(
 
     M = x.numel() // group_size
     N = group_size
+
+    if _try_musa_prefill_per_token_group_quant_8bit(
+        x=x,
+        x_q=x_q,
+        x_s=x_s,
+        group_size=group_size,
+        eps=eps,
+        bit8_min=bit8_min,
+        bit8_max=bit8_max,
+        column_major_scales=column_major_scales,
+        scale_tma_aligned=scale_tma_aligned,
+        scale_ue8m0=scale_ue8m0,
+    ):
+        return x_q, x_s
 
     BLOCK = triton.next_power_of_2(N)
     # heuristics for number of warps
@@ -550,18 +663,6 @@ def sglang_per_token_group_quant_fp8(
     ), "the last dimension of `x` cannot be divisible by `group_size`"
     assert x.is_contiguous(), "`x` is not contiguous"
 
-    tile_result = _try_tilekernels_per_token_cast_musa(
-        x,
-        group_size,
-        column_major_scales,
-        scale_tma_aligned,
-        scale_ue8m0,
-        fuse_silu_and_mul,
-        masked_m,
-    )
-    if tile_result is not None:
-        return tile_result
-
     out_shape = (*x.shape[:-1], x.shape[-1] // (2 if fuse_silu_and_mul else 1))
 
     x_q = torch.empty(out_shape, device=x.device, dtype=fp8_dtype)
@@ -580,6 +681,34 @@ def sglang_per_token_group_quant_fp8(
         enable_v2 = group_size in _V2_KERNEL_SUPPORTED_GROUP_SIZES or _is_musa
 
     if x.shape[0] > 0:
+        if _try_musa_prefill_per_token_group_quant_8bit(
+            x=x,
+            x_q=x_q,
+            x_s=x_s,
+            group_size=group_size,
+            eps=eps,
+            bit8_min=fp8_min,
+            bit8_max=fp8_max,
+            column_major_scales=column_major_scales,
+            scale_tma_aligned=scale_tma_aligned,
+            scale_ue8m0=scale_ue8m0,
+            fuse_silu_and_mul=fuse_silu_and_mul,
+            masked_m=masked_m,
+        ):
+            return x_q, x_s
+
+        tile_result = _try_tilekernels_per_token_cast_musa(
+            x,
+            group_size,
+            column_major_scales,
+            scale_tma_aligned,
+            scale_ue8m0,
+            fuse_silu_and_mul,
+            masked_m,
+        )
+        if tile_result is not None:
+            return tile_result
+
         # Temporary
         if enable_sgl_per_token_group_quant_8bit:
             if enable_v2:

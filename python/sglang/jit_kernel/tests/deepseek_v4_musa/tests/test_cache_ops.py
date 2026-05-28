@@ -41,7 +41,7 @@ def _indexer_store_ref(
     return cache
 
 
-@pytest.mark.parametrize("num_tokens", range(1, 17))
+@pytest.mark.parametrize("num_tokens", [*range(1, 17), 128])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_indexer_fused_store_cache_decode_m1_m16(num_tokens: int, dtype: torch.dtype) -> None:
     device = get_musa_device()

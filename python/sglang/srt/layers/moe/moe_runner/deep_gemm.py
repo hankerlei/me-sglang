@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
@@ -63,27 +64,46 @@ _DEEPGEMM_ON_H20 = get_bool_env_var("SGLANG_DEEPGEMM_ON_H20")
 _TILEKERNELS_SWIGLU_QUANT_MIN_ROWS = 1024
 
 
+def _debug_tilekernels_swiglu_quant_miss_musa(reason: str) -> None:
+    if os.environ.get("SGLANG_DEBUG_TILEKERNELS_SWIGLU_QUANT") == "1":
+        print(f"[SGLang][MUSA] TileKernels SwiGLU+quant miss: {reason}", flush=True)
+
+
 def _try_tilekernels_swiglu_quant_musa(
     gateup_output: torch.Tensor,
     group_size: int,
     swiglu_limit: Optional[float],
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_SWIGLU_QUANT.get()):
+        _debug_tilekernels_swiglu_quant_miss_musa("disabled_or_non_musa")
         return None
-    if (
-        gateup_output.dim() == 2
-        and gateup_output.shape[0]
-        < _TILEKERNELS_SWIGLU_QUANT_MIN_ROWS
-    ):
+    if gateup_output.dim() != 2:
+        _debug_tilekernels_swiglu_quant_miss_musa(
+            f"rank={gateup_output.dim()} expected=2"
+        )
         return None
-    if (
-        gateup_output.dim() != 2
-        or gateup_output.shape[-1] % 2 != 0
-        or group_size != 128
-        or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-        or gateup_output.dtype not in (torch.bfloat16, torch.float16)
-        or not gateup_output.is_contiguous()
-    ):
+    if gateup_output.shape[0] < _TILEKERNELS_SWIGLU_QUANT_MIN_ROWS:
+        _debug_tilekernels_swiglu_quant_miss_musa(
+            f"rows={gateup_output.shape[0]} below_prefill_threshold="
+            f"{_TILEKERNELS_SWIGLU_QUANT_MIN_ROWS}"
+        )
+        return None
+    if gateup_output.shape[-1] % 2 != 0:
+        _debug_tilekernels_swiglu_quant_miss_musa(
+            f"hidden2={gateup_output.shape[-1]} is_odd"
+        )
+        return None
+    if group_size != 128:
+        _debug_tilekernels_swiglu_quant_miss_musa(f"group_size={group_size}")
+        return None
+    if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
+        _debug_tilekernels_swiglu_quant_miss_musa("scale_ue8m0_enabled")
+        return None
+    if gateup_output.dtype not in (torch.bfloat16, torch.float16):
+        _debug_tilekernels_swiglu_quant_miss_musa(f"dtype={gateup_output.dtype}")
+        return None
+    if not gateup_output.is_contiguous():
+        _debug_tilekernels_swiglu_quant_miss_musa("input_not_contiguous")
         return None
 
     try:
@@ -102,7 +122,10 @@ def _try_tilekernels_swiglu_quant_musa(
             use_packed_ue8m0=False,
             clamped_count=None,
         )
-    except Exception:
+    except Exception as exc:
+        _debug_tilekernels_swiglu_quant_miss_musa(
+            f"tile_kernels_exception={type(exc).__name__}: {exc}"
+        )
         return None
 
     expected_output_shape = (
@@ -114,6 +137,10 @@ def _try_tilekernels_swiglu_quant_musa(
         expected_output_shape[1] // group_size,
     )
     if quantized.shape != expected_output_shape or scale.shape != expected_scale_shape:
+        _debug_tilekernels_swiglu_quant_miss_musa(
+            f"bad_output_shape quantized={tuple(quantized.shape)} scale={tuple(scale.shape)} "
+            f"expected_quantized={expected_output_shape} expected_scale={expected_scale_shape}"
+        )
         return None
     return quantized, scale.to(torch.float32)
 

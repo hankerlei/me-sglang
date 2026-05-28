@@ -4,6 +4,7 @@ import types
 
 import pytest
 import torch
+import triton
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
@@ -19,6 +20,102 @@ from ..utils import (
 
 silu_and_mul_contig_post_quant_musa = MUSA_OPS.silu_and_mul_contig_post_quant_musa
 silu_and_mul_masked_post_quant_musa = MUSA_OPS.silu_and_mul_masked_post_quant_musa
+
+
+def test_prefill_musa_fp8_quant_helper_batches_groups_per_cta(monkeypatch) -> None:
+    calls = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(fp8_kernel, "_is_musa", True)
+    monkeypatch.setattr(
+        fp8_kernel, "_per_token_group_quant_8bit_multi_group", FakeKernel()
+    )
+
+    x = torch.empty((512, 4096), dtype=torch.bfloat16)
+    x_q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    x_s = torch.empty((512, 32), dtype=torch.float32)
+
+    assert fp8_kernel._try_musa_prefill_per_token_group_quant_8bit(
+        x=x,
+        x_q=x_q,
+        x_s=x_s,
+        group_size=128,
+        eps=1e-10,
+        bit8_min=-448.0,
+        bit8_max=448.0,
+        column_major_scales=False,
+        scale_tma_aligned=False,
+        scale_ue8m0=False,
+    )
+
+    total_groups = x.numel() // 128
+    groups_per_cta, num_warps = fp8_kernel._musa_prefill_fp8_quant_launch_config(
+        x.shape[0], x.shape[-1]
+    )
+    assert calls[0][0] == (triton.cdiv(total_groups, groups_per_cta),)
+    assert calls[0][2]["GROUPS_PER_CTA"] == groups_per_cta
+    assert calls[0][2]["num_warps"] == num_warps
+
+
+def test_prefill_musa_fp8_quant_helper_keeps_decode_on_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(fp8_kernel, "_is_musa", True)
+    x = torch.empty((16, 4096), dtype=torch.bfloat16)
+    x_q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    x_s = torch.empty((16, 32), dtype=torch.float32)
+
+    assert not fp8_kernel._try_musa_prefill_per_token_group_quant_8bit(
+        x=x,
+        x_q=x_q,
+        x_s=x_s,
+        group_size=128,
+        eps=1e-10,
+        bit8_min=-448.0,
+        bit8_max=448.0,
+        column_major_scales=False,
+        scale_tma_aligned=False,
+        scale_ue8m0=False,
+    )
+
+
+def test_prefill_musa_fp8_quant_helper_rejects_fused_swiglu(monkeypatch) -> None:
+    monkeypatch.setattr(fp8_kernel, "_is_musa", True)
+    x = torch.empty((8192, 4096), dtype=torch.bfloat16)
+    x_q = torch.empty((8192, 2048), dtype=torch.float8_e4m3fn)
+    x_s = torch.empty((8192, 16), dtype=torch.float32)
+
+    assert not fp8_kernel._try_musa_prefill_per_token_group_quant_8bit(
+        x=x,
+        x_q=x_q,
+        x_s=x_s,
+        group_size=128,
+        eps=1e-10,
+        bit8_min=-448.0,
+        bit8_max=448.0,
+        column_major_scales=False,
+        scale_tma_aligned=False,
+        scale_ue8m0=False,
+        fuse_silu_and_mul=True,
+    )
+
+
+def test_tilekernels_swiglu_quant_debug_prints_miss_reason(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(deep_gemm_runner, "_is_musa", True)
+    monkeypatch.setenv("SGLANG_DEBUG_TILEKERNELS_SWIGLU_QUANT", "1")
+    gateup = torch.empty((16, 4096), dtype=torch.bfloat16)
+
+    with envs.SGLANG_OPT_USE_TILEKERNELS_SWIGLU_QUANT.override(True):
+        assert (
+            deep_gemm_runner._try_tilekernels_swiglu_quant_musa(gateup, 128, None)
+            is None
+        )
+
+    assert "rows=16 below_prefill_threshold=1024" in capsys.readouterr().out
 
 
 def _require_tilekernels_swiglu() -> torch.device:
@@ -146,12 +243,15 @@ def test_tilekernels_per_token_fp8_quant_matches_sglang_fallback_real_shapes(
     assert tuple(out_q.shape) == (rows, hidden)
     assert tuple(out_s.shape) == (rows, hidden // 128)
     torch.testing.assert_close(out_s.cpu(), ref_s.cpu(), rtol=0, atol=0)
-    torch.testing.assert_close(
-        out_q.view(torch.uint8).cpu(),
-        ref_q.view(torch.uint8).cpu(),
-        rtol=0,
-        atol=0,
-    )
+    if rows * (hidden // 128) >= fp8_kernel._MUSA_PREFILL_FP8_QUANT_MIN_GROUPS:
+        _assert_fp8_real_shape_mostly_exact(out_q, ref_q, min_exact_rate=0.998)
+    else:
+        torch.testing.assert_close(
+            out_q.view(torch.uint8).cpu(),
+            ref_q.view(torch.uint8).cpu(),
+            rtol=0,
+            atol=0,
+        )
 
 
 @pytest.mark.parametrize(

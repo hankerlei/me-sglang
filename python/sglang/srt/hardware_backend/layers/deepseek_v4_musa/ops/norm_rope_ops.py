@@ -852,48 +852,47 @@ def _try_tilelang_rope_hadamard_inplace_musa(
     if positions.dim() != 1 or positions.shape[0] != q.shape[0]:
         return False, f"positions must be 1D with one entry per token; {context}"
     if heads_per_block is None:
-        try:
-            heads_per_block = int(os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_HPB", "1"))
-        except ValueError:
-            return False, (
-                "SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_HPB must be an integer "
-                f"when set; {context}"
-            )
-    if heads_per_block not in (1, 2, 4):
-        return False, f"heads_per_block must be one of 1, 2, 4, got {heads_per_block}; {context}"
+        if int(q.shape[0]) >= 256:
+            heads_per_block = 8
+        elif int(q.shape[0]) >= 128:
+            heads_per_block = 4
+        else:
+            heads_per_block = 1
+    if heads_per_block not in (1, 2, 4, 8):
+        return False, f"heads_per_block must be one of 1, 2, 4, 8, got {heads_per_block}; {context}"
     if int(q.shape[1]) % heads_per_block != 0:
         return False, f"num_heads={int(q.shape[1])} must be divisible by heads_per_block={heads_per_block}; {context}"
     if pingpong is None:
-        pingpong = (
-            os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_PINGPONG", "0").strip().lower()
-            in ("1", "true", "yes", "on")
-        )
-    use_fast = (
-        os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_FAST", "0").strip().lower()
-        in ("1", "true", "yes", "on")
-    )
+        pingpong = False
     try:
-        if use_fast:
-            if heads_per_block != 1 or pingpong:
-                return False, (
-                    "fast RoPE+Hadamard path requires heads_per_block=1 and pingpong=0; "
-                    f"{context}"
-                )
-            kernel = _tilelang_rope_hadamard_inplace_kernel_fast(
-                input_dtype,
-                int(q.shape[1]),
-                positions_dtype,
+        if pingpong:
+            return False, (
+                "fast RoPE+Hadamard path requires pingpong=0; "
+                f"{context}"
             )
-        else:
+        if input_dtype == "float32":
+            # The production path is bf16. Keep fp32 validation on the
+            # conservative 3D kernel because the flat/i32 fast variant is
+            # only intended to reduce bf16 prefill integer-address pressure.
+            fp32_heads_per_block = min(heads_per_block, 4)
             kernel = _tilelang_rope_hadamard_inplace_kernel(
                 input_dtype,
                 int(q.shape[1]),
                 positions_dtype,
-                heads_per_block=heads_per_block,
-                pingpong=pingpong,
-                threads=128 * heads_per_block,
+                heads_per_block=fp32_heads_per_block,
+                pingpong=False,
+                threads=128 * fp32_heads_per_block,
             )
-        kernel(q, _view_as_real_freqs(freqs_cis), positions, float(scale))
+            q_arg = q
+        else:
+            kernel = _tilelang_rope_hadamard_inplace_kernel_fast(
+                input_dtype,
+                int(q.shape[1]),
+                positions_dtype,
+                heads_per_block=heads_per_block,
+            )
+            q_arg = q.view(-1)
+        kernel(q_arg, _view_as_real_freqs(freqs_cis), positions, float(scale))
     except Exception as exc:
         return False, f"TileLang RoPE+Hadamard launch failed: {type(exc).__name__}: {exc}; {context}"
     return True, ""

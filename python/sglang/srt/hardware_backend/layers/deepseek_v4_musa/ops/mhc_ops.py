@@ -3,6 +3,7 @@ import torch
 from ..kernels.mhc_kernels import (
     _tilelang_mhc_post_2d_kernel,
     _tilelang_mhc_post_kernel,
+    _tilelang_mhc_pre_big_fuse_decode_split_kernel,
     _tilelang_mhc_pre_big_fuse_kernel,
     _tilelang_mhc_pre_norm_fn_fwd_mul_kernel,
     round_to_tf32,
@@ -15,18 +16,26 @@ def _require_contiguous(name: str, tensor: torch.Tensor) -> None:
         raise ValueError(f"DeepSeekV4 MUSA MHC {name} must be contiguous.")
 
 
-def _resolve_big_fuse_config(num_tokens: int) -> tuple[int, int, str]:
+def _resolve_big_fuse_config(
+    num_tokens: int, n_splits: int = 0
+) -> tuple[int, int, str]:
     threads = envs.SGLANG_OPT_MHC_PRE_BIG_FUSE_THREADS.get()
     hidden_block = envs.SGLANG_OPT_MHC_PRE_BIG_FUSE_HIDDEN_BLOCK.get()
     pass_config = envs.SGLANG_OPT_MHC_PRE_BIG_FUSE_PASS_CONFIG.get().strip().lower()
 
+    is_tiny_decode = num_tokens <= 32
     is_decode_like = num_tokens <= 64
+    is_mid_prefill = 128 < num_tokens <= 512
     if threads <= 0:
-        threads = 128
+        threads = 128 if is_tiny_decode else 256 if is_decode_like else 128
     if hidden_block <= 0:
-        hidden_block = 512 if is_decode_like else 1024
+        hidden_block = 512 if is_tiny_decode or is_mid_prefill else 1024
     if pass_config == "auto":
-        pass_config = "safe"
+        pass_config = (
+            "aggressive_index32"
+            if (is_decode_like or is_mid_prefill) and n_splits != 1
+            else "safe"
+        )
     return threads, hidden_block, pass_config
 
 
@@ -226,8 +235,15 @@ def mhc_pre_big_fuse(
     _require_contiguous("comb_mix", comb_mix)
     _require_contiguous("layer_input", layer_input)
 
-    threads, hidden_block, pass_config = _resolve_big_fuse_config(num_tokens)
-    _tilelang_mhc_pre_big_fuse_kernel(
+    threads, hidden_block, pass_config = _resolve_big_fuse_config(
+        num_tokens, gemm_out_mul.shape[0]
+    )
+    kernel_factory = (
+        _tilelang_mhc_pre_big_fuse_decode_split_kernel
+        if num_tokens <= 64
+        else _tilelang_mhc_pre_big_fuse_kernel
+    )
+    kernel_factory(
         hidden_size,
         rms_eps,
         mhc_pre_eps,
