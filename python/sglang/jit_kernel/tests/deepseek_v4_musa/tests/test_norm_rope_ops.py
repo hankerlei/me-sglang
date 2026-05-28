@@ -506,10 +506,12 @@ def test_fused_rope_hadamard_musa_real_tilelang_matches_reference_on_musa(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("positions_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("num_tokens", [1, 16, 128])
+@pytest.mark.parametrize("heads_per_block", [1, 4, 8])
 def test_fused_rope_hadamard_fast_musa_real_tilelang_matches_reference_on_musa(
     dtype: torch.dtype,
     positions_dtype: torch.dtype,
     num_tokens: int,
+    heads_per_block: int,
 ) -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
         pytest.skip("set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 to run real TileLang MUSA kernel validation")
@@ -528,22 +530,14 @@ def test_fused_rope_hadamard_fast_musa_real_tilelang_matches_reference_on_musa(
     freqs = torch.polar(torch.ones_like(angles), angles).to(torch.complex64)
     positions = torch.arange(num_tokens, device=device, dtype=positions_dtype)
 
-    old = os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_FAST")
-    os.environ["SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_FAST"] = "1"
-    try:
-        got = q.clone()
-        ok, reason = MUSA_OPS._try_tilelang_rope_hadamard_inplace_musa(
-            got,
-            freqs,
-            positions,
-            heads_per_block=1,
-            pingpong=False,
-        )
-    finally:
-        if old is None:
-            os.environ.pop("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_FAST", None)
-        else:
-            os.environ["SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD_FAST"] = old
+    got = q.clone()
+    ok, reason = MUSA_OPS._try_tilelang_rope_hadamard_inplace_musa(
+        got,
+        freqs,
+        positions,
+        heads_per_block=heads_per_block,
+        pingpong=False,
+    )
 
     assert ok, reason
     expected = _rope_hadamard_reference(q.cpu(), freqs.cpu(), positions.cpu())

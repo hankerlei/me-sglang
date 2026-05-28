@@ -1112,6 +1112,16 @@ def biased_topk_tilelang_musa_impl(
         apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
     )
     if result is None:
+        if gating_output.device.type == "musa":
+            from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops import (
+                _musa_graph_capture_enabled,
+            )
+
+            if _musa_graph_capture_enabled():
+                raise NotImplementedError(
+                    "DeepSeekV4 MUSA moe_fused_gate TileLang miss during graph capture; "
+                    "fallback to the original torch topk path is disabled in graph"
+                )
         return biased_topk_impl(
             hidden_states=hidden_states,
             gating_output=gating_output,
@@ -1678,12 +1688,9 @@ def select_experts(
             if _is_musa and envs.SGLANG_OPT_USE_TILELANG_MOE_FUSED_GATE.get():
                 _biased_topk = biased_topk_tilelang_musa_impl
             else:
-                use_jit_fused_topk = envs.SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK.get()
-                if _is_musa and not envs.SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK.is_set():
-                    use_jit_fused_topk = False
                 _biased_topk = (
                     biased_topk_jit_kernel_impl
-                    if use_jit_fused_topk
+                    if envs.SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK.get()
                     else biased_topk_impl
                 )
 

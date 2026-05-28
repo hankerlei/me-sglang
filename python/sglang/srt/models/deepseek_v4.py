@@ -77,6 +77,7 @@ from sglang.srt.utils.hf_transformers_utils import get_rope_config
 logger = logging.getLogger(__name__)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
+_TILELANG_WO_A_GEMM = envs.SGLANG_OPT_DSV4_MUSA_TILELANG_WO_A.get()
 
 
 def _env_flag(name: str) -> bool:
@@ -627,7 +628,29 @@ class MQALayer(nn.Module):
             o = output
         else:
             wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-            o = torch.einsum("tgd,grd->tgr", o, wo_a)
+            if _TILELANG_WO_A_GEMM:
+                from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+                    try_wo_a_strided_gemm_musa,
+                )
+
+                tilelang_o = try_wo_a_strided_gemm_musa(o, wo_a)
+                if tilelang_o is not None:
+                    o = tilelang_o
+                elif self.n_local_groups == 1:
+                    # Avoid torch.einsum materializing the strided attention output
+                    # before GEMM in the common TP=8 DeepSeek V4 path.
+                    o = torch.mm(o[:, 0, :], wo_a[0].t()).view(
+                        o.shape[0], 1, self.o_lora_rank
+                    )
+                else:
+                    o = torch.einsum("tgd,grd->tgr", o, wo_a)
+            else:
+                if self.n_local_groups == 1:
+                    o = torch.mm(o[:, 0, :], wo_a[0].t()).view(
+                        o.shape[0], 1, self.o_lora_rank
+                    )
+                else:
+                    o = torch.einsum("tgd,grd->tgr", o, wo_a)
 
         o, _ = self.wo_b(o.flatten(1))
 
@@ -724,10 +747,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             # pre-norm layer input. Keep RMSNorm outside that backend so graph
             # correctness is not coupled to a backend-specific fusion contract.
             mhc_pre_backend = envs.SGLANG_OPT_MHC_PRE_BACKEND.get().strip().lower()
+            prefer_separate_norm = mhc_pre_backend == "auto" and x.shape[0] > 64
             fuse_norm = norm is not None and mhc_pre_backend not in (
                 "sglang_tilelang",
                 "tilekernels",
-            )
+            ) and not prefer_separate_norm
             norm_kwargs = {}
             if fuse_norm:
                 norm_kwargs["norm_weight"] = norm.weight.data
@@ -1102,7 +1126,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                     metadata = forward_batch.attn_backend.forward_metadata
                     core_meta = metadata.core_attn_metadata
                     core_meta.apply_cp_reindex()
-                    core_meta.init_flashmla_related()
+                    core_meta.init_flashmla_related(is_prefill=True)
                     if metadata.indexer_metadata is not None:
                         metadata.indexer_metadata = (
                             forward_batch.attn_backend.init_forward_metadata_indexer(

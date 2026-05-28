@@ -1409,30 +1409,38 @@ def _tilelang_rope_hadamard_inplace_kernel_fast(
     input_dtype: str,
     num_heads: int,
     positions_dtype: str,
+    heads_per_block: int = 1,
 ):
     import tilelang
     import tilelang.language as T
 
+    from .kernel_common import _tilelang_musa_aggressive_pass_configs
+
     num_tokens = T.dynamic("num_tokens")
+    q_numel = T.dynamic("q_numel")
     num_freq_positions = T.dynamic("num_freq_positions")
     head_dim = 128
     rope_dim = 64
     half_dim = rope_dim // 2
     items_per_thread = 8
     active_threads = head_dim // items_per_thread
+    head_blocks = (num_heads + heads_per_block - 1) // heads_per_block
     tl_input_dtype = T.float32 if input_dtype.lower().strip() == "float32" else T.bfloat16
     tl_positions_dtype = T.int32 if positions_dtype.lower().strip() == "int32" else T.int64
     positions_stride = T.dynamic("positions_stride")
     freqs_pos_stride = T.dynamic("freqs_pos_stride")
     freqs_pair_stride = T.dynamic("freqs_pair_stride")
     freqs_component_stride = T.dynamic("freqs_component_stride")
-
     @_tilelang_jit(
         tilelang,
-        f"dsv4_rope_hadamard_fast_h128_r64_n{num_heads}_{input_dtype}_{positions_dtype}",
+        f"dsv4_rope_hadamard_fast_h128_r64_n{num_heads}_hpb{heads_per_block}_{input_dtype}_{positions_dtype}",
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+        ),
     )
     def rope_hadamard_fast_inplace_kernel(
-        q: T.Tensor[(num_tokens, num_heads, head_dim), tl_input_dtype],
+        q: T.Tensor[(q_numel,), tl_input_dtype],
         freqs_real_imag: T.StridedTensor[
             (num_freq_positions, half_dim, 2),
             (freqs_pos_stride, freqs_pair_stride, freqs_component_stride),
@@ -1441,9 +1449,17 @@ def _tilelang_rope_hadamard_inplace_kernel_fast(
         positions: T.StridedTensor[(num_tokens,), (positions_stride,), tl_positions_dtype],
         scale: T.float32,
     ):
-        with T.Kernel(num_tokens, num_heads, threads=active_threads) as (token_id, head_id):
+        with T.Kernel(num_tokens, head_blocks, threads=active_threads * heads_per_block) as (token_id, head_block):
             tx = T.get_thread_binding()
-            base = tx * items_per_thread
+            head_lane = tx // active_threads
+            lane = tx - head_lane * active_threads
+            head_id = head_block * heads_per_block + head_lane
+            base = lane * items_per_thread
+            q_base = (
+                T.Cast("int32", token_id) * (num_heads * head_dim)
+                + T.Cast("int32", head_id) * head_dim
+                + T.Cast("int32", base)
+            )
             v0 = T.alloc_fragment((1,), dtype=T.float32)
             v1 = T.alloc_fragment((1,), dtype=T.float32)
             v2 = T.alloc_fragment((1,), dtype=T.float32)
@@ -1457,45 +1473,45 @@ def _tilelang_rope_hadamard_inplace_kernel_fast(
             other = T.alloc_var(T.float32)
 
             if base < rope_dim:
-                v0[0] = T.cast(q[token_id, head_id, base], T.float32)
-                v1[0] = T.cast(q[token_id, head_id, base + 1], T.float32)
-                v2[0] = T.cast(q[token_id, head_id, base + 2], T.float32)
-                v3[0] = T.cast(q[token_id, head_id, base + 3], T.float32)
-                v4[0] = T.cast(q[token_id, head_id, base + 4], T.float32)
-                v5[0] = T.cast(q[token_id, head_id, base + 5], T.float32)
-                v6[0] = T.cast(q[token_id, head_id, base + 6], T.float32)
-                v7[0] = T.cast(q[token_id, head_id, base + 7], T.float32)
+                v0[0] = T.cast(q[q_base], T.float32)
+                v1[0] = T.cast(q[q_base + 1], T.float32)
+                v2[0] = T.cast(q[q_base + 2], T.float32)
+                v3[0] = T.cast(q[q_base + 3], T.float32)
+                v4[0] = T.cast(q[q_base + 4], T.float32)
+                v5[0] = T.cast(q[q_base + 5], T.float32)
+                v6[0] = T.cast(q[q_base + 6], T.float32)
+                v7[0] = T.cast(q[q_base + 7], T.float32)
             else:
-                pos = positions[token_id]
+                pos = T.Cast("int32", positions[token_id])
                 pair_base = (base - rope_dim) // 2
                 even = T.alloc_var(T.float32)
                 odd = T.alloc_var(T.float32)
                 c = T.alloc_var(T.float32)
                 s = T.alloc_var(T.float32)
 
-                even = T.cast(q[token_id, head_id, base], T.float32)
-                odd = T.cast(q[token_id, head_id, base + 1], T.float32)
+                even = T.cast(q[q_base], T.float32)
+                odd = T.cast(q[q_base + 1], T.float32)
                 c = freqs_real_imag[pos, pair_base, 0]
                 s = freqs_real_imag[pos, pair_base, 1]
                 v0[0] = even * c - odd * s
                 v1[0] = even * s + odd * c
 
-                even = T.cast(q[token_id, head_id, base + 2], T.float32)
-                odd = T.cast(q[token_id, head_id, base + 3], T.float32)
+                even = T.cast(q[q_base + 2], T.float32)
+                odd = T.cast(q[q_base + 3], T.float32)
                 c = freqs_real_imag[pos, pair_base + 1, 0]
                 s = freqs_real_imag[pos, pair_base + 1, 1]
                 v2[0] = even * c - odd * s
                 v3[0] = even * s + odd * c
 
-                even = T.cast(q[token_id, head_id, base + 4], T.float32)
-                odd = T.cast(q[token_id, head_id, base + 5], T.float32)
+                even = T.cast(q[q_base + 4], T.float32)
+                odd = T.cast(q[q_base + 5], T.float32)
                 c = freqs_real_imag[pos, pair_base + 2, 0]
                 s = freqs_real_imag[pos, pair_base + 2, 1]
                 v4[0] = even * c - odd * s
                 v5[0] = even * s + odd * c
 
-                even = T.cast(q[token_id, head_id, base + 6], T.float32)
-                odd = T.cast(q[token_id, head_id, base + 7], T.float32)
+                even = T.cast(q[q_base + 6], T.float32)
+                odd = T.cast(q[q_base + 7], T.float32)
                 c = freqs_real_imag[pos, pair_base + 3, 0]
                 s = freqs_real_imag[pos, pair_base + 3, 1]
                 v6[0] = even * c - odd * s
@@ -1554,7 +1570,7 @@ def _tilelang_rope_hadamard_inplace_kernel_fast(
 
             for stage in T.unroll(4):
                 lane_mask = T.int32(1) << stage
-                sign = T.if_then_else((tx & lane_mask) == 0, 1.0, -1.0)
+                sign = T.if_then_else((lane & lane_mask) == 0, 1.0, -1.0)
                 other = T.shfl_xor(v0[0], lane_mask)
                 v0[0] = sign * v0[0] + other
                 other = T.shfl_xor(v1[0], lane_mask)
@@ -1572,14 +1588,47 @@ def _tilelang_rope_hadamard_inplace_kernel_fast(
                 other = T.shfl_xor(v7[0], lane_mask)
                 v7[0] = sign * v7[0] + other
 
-            q[token_id, head_id, base] = T.cast(v0[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 1] = T.cast(v1[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 2] = T.cast(v2[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 3] = T.cast(v3[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 4] = T.cast(v4[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 5] = T.cast(v5[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 6] = T.cast(v6[0] * scale, tl_input_dtype)
-            q[token_id, head_id, base + 7] = T.cast(v7[0] * scale, tl_input_dtype)
+            if input_dtype.lower().strip() == "bfloat16":
+                out_f0 = T.alloc_local((4,), T.float32)
+                out_b0 = T.alloc_local((4,), T.bfloat16)
+                out_f1 = T.alloc_local((4,), T.float32)
+                out_b1 = T.alloc_local((4,), T.bfloat16)
+                out_f0[0] = v0[0] * scale
+                out_f0[1] = v1[0] * scale
+                out_f0[2] = v2[0] * scale
+                out_f0[3] = v3[0] * scale
+                out_f1[0] = v4[0] * scale
+                out_f1[1] = v5[0] * scale
+                out_f1[2] = v6[0] * scale
+                out_f1[3] = v7[0] * scale
+                for idx in T.vectorized(4):
+                    out_b0[idx] = T.cast(out_f0[idx], T.bfloat16)
+                    out_b1[idx] = T.cast(out_f1[idx], T.bfloat16)
+                p01 = T.Cast("uint32", T.reinterpret(out_b0[0], "uint16")) | (
+                    T.Cast("uint32", T.reinterpret(out_b0[1], "uint16")) << 16
+                )
+                p23 = T.Cast("uint32", T.reinterpret(out_b0[2], "uint16")) | (
+                    T.Cast("uint32", T.reinterpret(out_b0[3], "uint16")) << 16
+                )
+                p45 = T.Cast("uint32", T.reinterpret(out_b1[0], "uint16")) | (
+                    T.Cast("uint32", T.reinterpret(out_b1[1], "uint16")) << 16
+                )
+                p67 = T.Cast("uint32", T.reinterpret(out_b1[2], "uint16")) | (
+                    T.Cast("uint32", T.reinterpret(out_b1[3], "uint16")) << 16
+                )
+                T.stg32(q[q_base], p01)
+                T.stg32(q[q_base + 2], p23)
+                T.stg32(q[q_base + 4], p45)
+                T.stg32(q[q_base + 6], p67)
+            else:
+                q[q_base] = T.cast(v0[0] * scale, tl_input_dtype)
+                q[q_base + 1] = T.cast(v1[0] * scale, tl_input_dtype)
+                q[q_base + 2] = T.cast(v2[0] * scale, tl_input_dtype)
+                q[q_base + 3] = T.cast(v3[0] * scale, tl_input_dtype)
+                q[q_base + 4] = T.cast(v4[0] * scale, tl_input_dtype)
+                q[q_base + 5] = T.cast(v5[0] * scale, tl_input_dtype)
+                q[q_base + 6] = T.cast(v6[0] * scale, tl_input_dtype)
+                q[q_base + 7] = T.cast(v7[0] * scale, tl_input_dtype)
 
     return rope_hadamard_fast_inplace_kernel
 

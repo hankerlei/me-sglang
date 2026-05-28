@@ -12,6 +12,7 @@ from . import (
     norm_rope_ops,
     routing_ops,
     swiglu_quant_ops,
+    wo_a_ops,
 )
 from .ops_common import (
     _debug_musa_allow_torch_fallback,
@@ -35,6 +36,7 @@ _DOMAIN_MODULES = [
     hc_head_ops,
     mhc_ops,
     mhc_prenorm_ops,
+    wo_a_ops,
 ]
 
 for _module in _DOMAIN_MODULES:

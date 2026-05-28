@@ -9,6 +9,7 @@ from . import (
     mhc_kernels,
     norm_rope_kernels,
     routing_kernels,
+    wo_a_kernels,
 )
 
 _DOMAIN_MODULES = [
@@ -20,6 +21,7 @@ _DOMAIN_MODULES = [
     mhc_kernels,
     norm_rope_kernels,
     routing_kernels,
+    wo_a_kernels,
 ]
 
 for _module in _DOMAIN_MODULES:
