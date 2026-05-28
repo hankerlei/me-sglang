@@ -496,7 +496,15 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 
     if sampling_seed is None:
-        sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        if _is_musa:
+            try:
+                sampled_index = torch.multinomial(probs_sort, num_samples=1)
+            except Exception:
+                # Fallback: run multinomial on CPU and continue (keeps original sampling logic).
+                ps_cpu = probs_sort.detach().to(torch.float32).cpu()
+                sampled_index = torch.multinomial(ps_cpu, num_samples=1).to(probs_sort.device)
+        else:
+            sampled_index = torch.multinomial(probs_sort, num_samples=1)
     else:
         # NOTE: when using top-k/top-p/min-p sampling, we need to modify probs before we
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
@@ -619,7 +627,15 @@ def sampling_from_probs_torch(
     Note: For deterministic sampling from logprobs, use Sampler._sample_from_logprobs instead.
     """
     if sampling_seed is None:
-        sampled_index = torch.multinomial(probs, num_samples=1)
+        if _is_musa:
+            try:
+                sampled_index = torch.multinomial(probs, num_samples=1)
+            except Exception:
+                # Fallback: run multinomial on CPU and continue.
+                probs_cpu = probs.detach().to(torch.float32).cpu()
+                sampled_index = torch.multinomial(probs_cpu, num_samples=1).to(probs.device)
+        else:
+            sampled_index = torch.multinomial(probs, num_samples=1)
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
         sampled_index = multinomial_with_seed(
