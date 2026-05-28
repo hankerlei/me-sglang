@@ -603,18 +603,9 @@ class SparsePrefillChunkCache:
         topk indices from ``c4_sparse_page_indices`` by inverting the
         page-table mapping embedded in ``c4_flat_token_ids``.
         """
-        raw_max = int(c4_sparse_raw_indices.max().item())
-        if raw_max <= 0:
-            # MUSA JIT kernel workaround: raw_indices not populated.
-            # Rebuild from c4_sparse_page_indices and c4_flat_token_ids.
-            topk_indices = _rebuild_topk_from_page_indices(
-                c4_sparse_page_indices,
-                self.c4_flat_token_ids,
-                self.c4_page_size,
-                self.num_reqs,
-            )
-        else:
-            topk_indices = c4_sparse_raw_indices
+        # The MUSA prefill indexer populates request-local raw indices for
+        # sparse prefill. Avoid a per-layer device sync to inspect/fallback.
+        topk_indices = c4_sparse_raw_indices
 
         topk = topk_indices.shape[-1]
         if self.c4_combined_indices is None:

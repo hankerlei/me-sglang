@@ -424,7 +424,7 @@ class MQALayer(nn.Module):
         forward_batch: ForwardBatch,
         attn_backend: DeepseekV4AttnBackend,
         q_out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         assert self.alt_streams is not None
         assert len(self.alt_streams) >= 3
 
@@ -469,9 +469,10 @@ class MQALayer(nn.Module):
 
         del qkv_a
 
+        current_compressed_kv: Optional[torch.Tensor] = None
         if self.compressor is not None:
             with torch.cuda.stream(stream_compressor):
-                attn_backend.forward_core_compressor(
+                current_compressed_kv = attn_backend.forward_core_compressor(
                     x, forward_batch, self.layer_id, self.compressor
                 )
 
@@ -483,7 +484,7 @@ class MQALayer(nn.Module):
         current_stream.wait_stream(stream_compressor)
         current_stream.wait_stream(stream_indexer)
 
-        return q, kv
+        return q, kv, current_compressed_kv
 
     def _forward_prepare(
         self,
@@ -492,7 +493,7 @@ class MQALayer(nn.Module):
         forward_batch: ForwardBatch,
         attn_backend: DeepseekV4AttnBackend,
         q_out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x)
             q = qkv_a[..., : self.q_lora_rank]
@@ -536,8 +537,9 @@ class MQALayer(nn.Module):
 
         if self.indexer is not None:
             self.indexer(x=x, q_lora=q_lora, forward_batch=forward_batch)
+        current_compressed_kv: Optional[torch.Tensor] = None
         if self.compressor is not None:
-            attn_backend.forward_core_compressor(
+            current_compressed_kv = attn_backend.forward_core_compressor(
                 x,
                 forward_batch,
                 self.layer_id,
@@ -546,7 +548,7 @@ class MQALayer(nn.Module):
 
         if q_out is not None:
             q_out.copy_(q)
-        return q, kv
+        return q, kv, current_compressed_kv
 
     def forward(
         self,
@@ -580,25 +582,41 @@ class MQALayer(nn.Module):
             q_out = q_padded[:, tp_slice, :]
 
         if enable_multi_stream:
-            q, kv = self._forward_prepare_multi_stream(
+            q, kv, current_compressed_kv = self._forward_prepare_multi_stream(
                 x, positions, forward_batch, attn_backend, q_out
             )
         else:
-            q, kv = self._forward_prepare(
+            q, kv, current_compressed_kv = self._forward_prepare(
                 x, positions, forward_batch, attn_backend, q_out
             )
 
+        use_seq_pack_prefill_q = (
+            envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+            and self.tp_size > 1
+            and self.compress_ratio in (0, 128)
+            and forward_batch.forward_mode.is_prefill()
+            and q.shape[1] in (8, 16)
+        )
+        attn_q = (
+            q
+            if use_seq_pack_prefill_q
+            else (q_padded if q_padded is not None else q)
+        )
+        attn_tp_slice = slice(None) if use_seq_pack_prefill_q else tp_slice
+        attn_sink = self.attn_sink[tp_slice] if use_seq_pack_prefill_q else self.attn_sink
+
         o = attn_backend.forward(
-            q=q_padded if q_padded is not None else q,
+            q=attn_q,
             k=kv,
             v=kv,
             layer=self.attn_mqa,
             forward_batch=forward_batch,
             compress_ratio=self.compress_ratio,
-            attn_sink=self.attn_sink,
+            attn_sink=attn_sink,
             save_kv_cache=not self.overlap_store_cache,
+            current_compressed_kv=current_compressed_kv,
         )
-        o = o[:, tp_slice, :]
+        o = o[:, attn_tp_slice, :]
         fused_rope(
             o[..., -self.qk_rope_head_dim :],
             None,

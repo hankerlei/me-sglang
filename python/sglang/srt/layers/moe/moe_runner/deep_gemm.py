@@ -837,24 +837,9 @@ def post_permute_deep_gemm_to_standard(
     output = torch.empty(
         hidden_states_shape, dtype=hidden_states_dtype, device=hidden_states_device
     )
-    used_tilelang_post = False
-    try:
-        from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.moe_prefill_ops import (
-            try_moe_post_combine_tilelang_musa,
-        )
-
-        used_tilelang_post = try_moe_post_combine_tilelang_musa(
-            runner_output.hidden_states,
-            output,
-            src2dst,
-            topk_ids,
-            topk_weights,
-            runner_config.top_k,
-        )
-    except Exception:
-        used_tilelang_post = False
-
-    if not used_tilelang_post:
+    with torch.profiler.record_function("DSV4_MOE_POST_COMBINE"):
+        # TileLang post-combine is temporarily disabled in the production path:
+        # current E2E indicates a correctness/stability issue for real MoE shapes.
         post_reorder_triton_kernel[(hidden_states_shape[0],)](
             runner_output.hidden_states,
             output,

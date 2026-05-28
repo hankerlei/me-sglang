@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import functools
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -40,9 +41,7 @@ from sglang.srt.layers.attention.dsv4.metadata_kernel import (
 from sglang.srt.layers.attention.dsv4.quant_k_cache import (
     quant_to_nope_fp8_rope_bf16_pack_triton,
 )
-from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
-    SparsePrefillChunkCache,
-)
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillChunkCache
 from sglang.srt.layers.dp_attention import (
     get_attention_cp_rank,
     get_attention_cp_size,
@@ -50,7 +49,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import ceil_align
+from sglang.srt.utils import ceil_align, print_info_once
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -977,6 +976,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: Literal[0, 4, 128],
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
+        current_compressed_kv: Optional[torch.Tensor] = None,
         **_,
     ) -> torch.Tensor:
         self._maybe_upgrade_forward_metadata()
@@ -997,8 +997,20 @@ class DeepseekV4AttnBackend(
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
 
-            if forward_batch.forward_mode.is_extend_without_speculative() and (
+            use_sparse_prefill = (
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                and compress_ratio in (0, 128)
+                and q.ndim in (3, 4)
+                and (q.shape[2] if q.ndim == 4 else q.shape[1]) in (8, 16)
+                and q.shape[-1] == self.head_dim_v
+                and q.shape[0] % 4 == 0
+            )
+            # Keep C4 on the original paged-cache FlashMLA path. H8/H16
+            # C0/C128 sparse prefill is opt-in only until small-input E2E
+            # correctness is guarded.
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and use_sparse_prefill
             ):
                 return self._forward_prefill_sparse(
                     q=q,
@@ -1008,6 +1020,8 @@ class DeepseekV4AttnBackend(
                     token_to_kv_pool=token_to_kv_pool,
                     core_attn_metadata=core_attn_metadata,
                     attn_sink=attn_sink,
+                    current_swa_k=swa_k,
+                    current_compressed_kv=current_compressed_kv,
                 )
 
             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
@@ -1108,6 +1122,8 @@ class DeepseekV4AttnBackend(
         token_to_kv_pool: DeepSeekV4TokenToKVPool,
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
+        current_swa_k: Optional[torch.Tensor] = None,
+        current_compressed_kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Unified prefill via flash_mla_sparse_fwd. Replaces the
         flash_mla_with_kvcache call on the extend path. Per request,
@@ -1117,7 +1133,9 @@ class DeepseekV4AttnBackend(
         indices. Chunk-invariant scaffolding lives in
         ``self.forward_metadata.sparse_prefill_cache``.
         """
-        from flash_mla import flash_mla_sparse_fwd
+        import flash_mla
+
+        flash_mla_sparse_fwd = flash_mla.flash_mla_sparse_fwd
 
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
@@ -1145,6 +1163,7 @@ class DeepseekV4AttnBackend(
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
+            n_compressed = 0
         else:
             extra_page_size = {
                 4: token_to_kv_pool.page_size // 4,
