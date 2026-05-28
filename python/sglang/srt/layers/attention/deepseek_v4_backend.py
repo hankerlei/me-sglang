@@ -487,6 +487,7 @@ class DeepseekV4AttnBackend(
         seq_lens: torch.Tensor,
         out_cache_loc: Optional[torch.Tensor] = None,
         use_prefill_cuda_graph: bool = False,
+        seq_lens_cpu: Optional[List[int]] = None,
     ) -> Union[DSV4Metadata, DSV4RawVerifyMetadata]:
         if envs.SGLANG_PREP_IN_CUDA_GRAPH.get():
             assert out_cache_loc is not None
@@ -503,7 +504,8 @@ class DeepseekV4AttnBackend(
                 extend_seq_lens=extend_seq_lens,
             )
         else:
-            seq_lens_cpu = seq_lens.tolist()
+            if seq_lens_cpu is None:
+                seq_lens_cpu = seq_lens.tolist()
             return self.init_forward_metadata_target_verify_old(
                 max_seq_len=max_seq_len,
                 req_pool_indices=req_pool_indices,
@@ -676,6 +678,7 @@ class DeepseekV4AttnBackend(
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
                 out_cache_loc=forward_batch.out_cache_loc,
+                seq_lens_cpu=seq_lens_cpu.tolist(),
             )
         elif forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):
             extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
@@ -724,6 +727,7 @@ class DeepseekV4AttnBackend(
         encoder_lens: Optional[torch.Tensor],
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
+        out_cache_loc: Optional[torch.Tensor] = None,
     ) -> None:
         assert req_pool_indices.size(0) == bs
         assert seq_lens.size(0) == bs
@@ -750,12 +754,15 @@ class DeepseekV4AttnBackend(
             raw_type = DSV4RawVerifyMetadata
         elif bucket == _GraphBucket.DRAFT_EXTEND:
             num_tokens_per_bs = num_tokens // bs
+            if out_cache_loc is None:
+                out_cache_loc = torch.zeros(num_tokens, **self.cuda_int32_kwargs)
             metadata = self.init_forward_metadata_draft_extend(
                 max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
                 seq_lens_cpu=seq_lens.tolist(),
                 num_tokens_per_bs=num_tokens_per_bs,
+                out_cache_loc=out_cache_loc,
                 use_prefill_cuda_graph=True,
             )
         else:
@@ -840,15 +847,32 @@ class DeepseekV4AttnBackend(
                 seq_lens=seq_lens,
                 out_cache_loc=out_cache_loc_padded,
                 use_prefill_cuda_graph=True,
+                seq_lens_cpu=seq_lens_cpu.tolist(),
             )
         elif bucket == _GraphBucket.DRAFT_EXTEND:
+            assert out_cache_loc is not None, (
+                "DRAFT_EXTEND cuda-graph replay requires out_cache_loc; "
+                "set attn_backend._replay_forward_batch before "
+                "init_forward_metadata_replay_cuda_graph."
+            )
             num_tokens_per_bs = self.draft_extend_num_tokens_per_bs
+            num_tokens = num_tokens_per_bs * bs
+            if len(out_cache_loc) < num_tokens:
+                out_cache_loc_padded = torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+            else:
+                out_cache_loc_padded = out_cache_loc[:num_tokens]
             temp_metadata = self.init_forward_metadata_draft_extend(
                 max_seq_len=chosen_max_seq_len,
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
                 seq_lens_cpu=seq_lens_cpu.tolist(),
                 num_tokens_per_bs=num_tokens_per_bs,
+                out_cache_loc=out_cache_loc_padded,
                 use_prefill_cuda_graph=True,
             )
         else:
