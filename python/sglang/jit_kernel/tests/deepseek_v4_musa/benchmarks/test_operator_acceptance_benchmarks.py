@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.mhc_ops import (
     mhc_pre_big_fuse,
 )
 from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.norm_rope_ops import (
+    _try_tilelang_rope_hadamard_inplace_musa,
     fused_rope_musa,
     rmsnorm_self_musa,
 )
@@ -263,6 +264,24 @@ def test_operator_bench_norm_rope_acceptance() -> None:
 
     rope_stats = _bench_device_ms(lambda: fused_rope_musa(q_rope, k_rope, freqs, positions))
     _record_result("fused_rope_qk_64_b1_8192", rope_stats, budget_ms=6.0)
+
+
+def test_operator_bench_c4_indexer_rope_hadamard_acceptance() -> None:
+    device = _require_operator_benchmark_env()
+    _configure_production_like_env()
+    torch.manual_seed(2026052909)
+    q = (torch.randn((_PREFILL_TOKENS, 64, 128), device=device) * 0.2).to(torch.bfloat16)
+    positions = torch.arange(_PREFILL_TOKENS, device=device, dtype=torch.int64)
+    freqs = _make_freqs(device, _PREFILL_TOKENS, 64)
+
+    def run() -> None:
+        ok, reason = _try_tilelang_rope_hadamard_inplace_musa(q, freqs, positions)
+        assert ok, reason
+
+    run()
+    _sync()
+    stats_obj = _bench_device_ms(run)
+    _record_result("c4_indexer_rope_hadamard_h64_b1_8192", stats_obj, budget_ms=2.0)
 
 
 def _group_count(env_name: str, default: int) -> int:

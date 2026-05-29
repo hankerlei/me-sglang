@@ -695,14 +695,7 @@ class C4Indexer(nn.Module):
     def compute_q(self, q_lora: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        use_fused_rope_hadamard = (
-            os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD", "0").strip().lower()
-            in ("1", "true", "yes", "on")
-            and q.device.type == "musa"
-            and self.head_dim == 128
-            and self.rope_head_dim == 64
-        )
-        if use_fused_rope_hadamard:
+        if q.device.type == "musa" and self.head_dim == 128 and self.rope_head_dim == 64:
             from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.norm_rope_ops import (
                 _try_tilelang_rope_hadamard_inplace_musa,
             )
@@ -715,6 +708,7 @@ class C4Indexer(nn.Module):
                     "DeepSeekV4 MUSA fused C4 indexer RoPE+Hadamard missed during graph capture; "
                     f"fallback is not graph-safe. Reason: {reason}"
                 )
+            logger.debug("DSV4 C4 indexer fused RoPE+Hadamard missed: %s", reason)
         fused_rope(
             q[..., -self.rope_head_dim :],
             None,
