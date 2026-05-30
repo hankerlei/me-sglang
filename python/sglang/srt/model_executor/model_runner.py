@@ -2586,6 +2586,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             max_bs=batch_size,
             max_num_token=num_tokens,
             hidden_size=self.model_config.hidden_size,
+            pp_proxy_hidden_size=getattr(self.model, "pp_proxy_hidden_size", None),
+            pp_proxy_tensor_names=getattr(self.model, "pp_proxy_tensor_names", None),
             vocab_size=self.model_config.vocab_size,
             dtype=self.model_config.dtype,
             dp_size=self.server_args.dp_size,

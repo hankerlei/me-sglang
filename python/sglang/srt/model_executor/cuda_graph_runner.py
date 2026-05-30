@@ -163,6 +163,8 @@ class DecodeInputBuffers(ForwardInputBuffers):
         max_bs: int,
         max_num_token: int,
         hidden_size: int,
+        pp_proxy_hidden_size: Optional[int],
+        pp_proxy_tensor_names: Optional[Tuple[str, ...]],
         vocab_size: int,
         dtype: torch.dtype,
         dp_size: int,
@@ -209,9 +211,14 @@ class DecodeInputBuffers(ForwardInputBuffers):
             )
 
             if pp_size > 1:
+                pp_proxy_hidden_size = pp_proxy_hidden_size or hidden_size
+                pp_proxy_tensor_names = pp_proxy_tensor_names or (
+                    "hidden_states",
+                    "residual",
+                )
                 pp_proxy_tensors = {
-                    "hidden_states": torch.zeros((max_bs, hidden_size), dtype=dtype),
-                    "residual": torch.zeros((max_bs, hidden_size), dtype=dtype),
+                    name: torch.zeros((max_bs, pp_proxy_hidden_size), dtype=dtype)
+                    for name in pp_proxy_tensor_names
                 }
             else:
                 pp_proxy_tensors = None
@@ -702,6 +709,12 @@ class CudaGraphRunner:
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
+            pp_proxy_hidden_size=getattr(
+                self.model_runner.model, "pp_proxy_hidden_size", None
+            ),
+            pp_proxy_tensor_names=getattr(
+                self.model_runner.model, "pp_proxy_tensor_names", None
+            ),
             vocab_size=self.model_runner.model_config.vocab_size,
             dtype=self.model_runner.model_config.dtype,
             dp_size=self.dp_size,
