@@ -100,6 +100,16 @@ def _jit_topk_musa_module() -> Module:
 
 
 @cache_once
+def _jit_topk1024_musa_module() -> Module:
+    return load_jit(
+        make_name("topk1024_musa"),
+        cuda_files=["deepseek_v4/topk_1024_musa.cuh"],
+        cuda_wrappers=[("topk_transform", "MusaTopK1024Kernel::transform")],
+        extra_cuda_cflags=["-use_fast_math"],
+    )
+
+
+@cache_once
 def _jit_topk1024_module() -> Module:
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
@@ -374,21 +384,35 @@ def topk_transform_512(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    if (
-        _is_musa_tensor(scores)
-        and os.getenv("SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK512") == "1"
-        and out_page_indices.shape[1] == 512
-    ):
-        module = _jit_topk_musa_module()
-        module.topk_transform(
-            scores,
-            seq_lens,
-            page_tables,
-            out_page_indices,
-            page_size,
-            out_raw_indices,
-        )
-        return
+    if _is_musa_tensor(scores):
+        if (
+            envs.SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK512.get()
+            and out_page_indices.shape[1] == 512
+        ):
+            module = _jit_topk_musa_module()
+            module.topk_transform(
+                scores,
+                seq_lens,
+                page_tables,
+                out_page_indices,
+                page_size,
+                out_raw_indices,
+            )
+            return
+        if (
+            envs.SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK1024.get()
+            and out_page_indices.shape[1] == 1024
+        ):
+            module = _jit_topk1024_musa_module()
+            module.topk_transform(
+                scores,
+                seq_lens,
+                page_tables,
+                out_page_indices,
+                page_size,
+                out_raw_indices,
+            )
+            return
 
     if out_page_indices.shape[1] == 512:
         module = _jit_topk_module()

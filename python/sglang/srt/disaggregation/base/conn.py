@@ -43,6 +43,8 @@ class KVArgs:
     # for pp prefill
     pp_rank: int
     prefill_start_layer: int
+    prefill_end_layer: int
+    mla_compression_ratios: Optional[List[int]]
     # for system dp
     system_dp_rank: int
 
@@ -96,7 +98,7 @@ class BaseKVSender(ABC):
     def send(
         self,
         kv_indices: npt.NDArray[np.int32],
-        state_indices: Optional[List[int]] = None,
+        state_indices: Optional[List] = None,
     ):
         """
         Send the kv cache at the given kv indices and the extra cache/state at the given indices to the decoder server.
@@ -154,7 +156,7 @@ class BaseKVReceiver(ABC):
         self,
         kv_indices: npt.NDArray[np.int32],
         aux_index: Optional[int] = None,
-        state_indices: Optional[List[int]] = None,
+        state_indices: Optional[List] = None,
         decode_prefix_len: Optional[int] = None,
     ):
         """
