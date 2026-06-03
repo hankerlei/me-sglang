@@ -49,6 +49,62 @@ def _cache_row(cache: torch.Tensor, loc: int, page_size: int) -> torch.Tensor:
     return cache[page, start : start + row_bytes]
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_indexer_fused_store_cache_prefill_ignores_invalid_indices(dtype: torch.dtype) -> None:
+    device = get_musa_device()
+    torch.manual_seed(20260603)
+    num_tokens = 129
+    page_size = 64
+    num_pages = 2
+    input = (torch.randn((num_tokens, 128), device=device, dtype=torch.float32) * 3.0).to(dtype)
+    capacity = num_pages * page_size
+    indices = torch.empty((num_tokens,), device=device, dtype=torch.int32)
+    indices[0::3] = -1
+    indices[1::3] = capacity
+    indices[2::3] = capacity + 17
+    cache = torch.full(
+        (num_pages, page_size * (128 + 4)),
+        0xCD,
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    fused_store_cache_musa(input, cache, indices, page_size=page_size, type="indexer")
+    torch.musa.synchronize()
+
+    assert torch.equal(cache, torch.full_like(cache, 0xCD))
+
+
+@pytest.mark.parametrize("page_size", [2, 64, 256])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flashmla_fused_store_cache_prefill_ignores_invalid_indices(
+    page_size: int,
+    dtype: torch.dtype,
+) -> None:
+    device = get_musa_device()
+    torch.manual_seed(20260604 + page_size)
+    num_tokens = 129
+    num_pages = 4
+    input = (torch.randn((num_tokens, 512), device=device, dtype=torch.float32) * 3.0).to(dtype)
+    capacity = num_pages * page_size
+    indices = torch.empty((num_tokens,), device=device, dtype=torch.int32)
+    indices[0::3] = -1
+    indices[1::3] = capacity
+    indices[2::3] = capacity + 17
+    page_bytes = page_size * (448 + 64 * 2) + page_size * 8
+    cache = torch.full(
+        (num_pages, page_bytes),
+        0xCD,
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    fused_store_cache_musa(input, cache, indices, page_size=page_size, type="flashmla")
+    torch.musa.synchronize()
+
+    assert torch.equal(cache, torch.full_like(cache, 0xCD))
+
+
 @pytest.mark.parametrize("num_tokens", [*range(1, 17), 128])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_indexer_fused_store_cache_decode_m1_m16(num_tokens: int, dtype: torch.dtype) -> None:
