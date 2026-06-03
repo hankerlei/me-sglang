@@ -1243,24 +1243,9 @@ def silu_and_mul_masked_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
-    if _is_musa_tensor(input) and _musa_swiglu_quant_enabled():
-        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
-            silu_and_mul_masked_post_quant_musa,
-        )
-
-        silu_and_mul_masked_post_quant_musa(
-            input,
-            output,
-            output_scale,
-            quant_group_size,
-            masked_m,
-            scale_ue8m0,
-            topk,
-            transposed,
-            swiglu_limit,
-            swizzle,
-        )
-        return
+    # Keep masked MoE SwiGLU quant on the original JIT path. The current
+    # TileKernels opt-in packs expert rows via bool-mask indexing, which lowers
+    # to aten::nonzero on MUSA and adds D2H count syncs in EP decode.
 
     apply_swiglu_limit = swiglu_limit is not None
     if swizzle:

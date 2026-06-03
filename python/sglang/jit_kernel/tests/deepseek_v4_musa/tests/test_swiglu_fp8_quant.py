@@ -6,6 +6,7 @@ import pytest
 import torch
 import triton
 
+from sglang.jit_kernel.deepseek_v4 import silu_and_mul_masked_post_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
 from sglang.srt.layers.quantization import fp8_kernel
@@ -145,6 +146,124 @@ def _require_tilekernels_fp8_quant() -> torch.device:
     ):
         pytest.skip("tile_kernels.quant per_token_cast runtime path unavailable")
     return device
+
+
+def _run_jit_masked_swiglu_quant_compile_case(
+    name: str,
+    device: torch.device,
+    num_experts: int,
+    num_tokens: int,
+    hidden: int,
+    masked_values: list[int],
+    swiglu_limit: float | None,
+) -> None:
+    torch.manual_seed(num_experts + num_tokens + hidden)
+    input = (
+        torch.randn(
+            (num_experts, num_tokens, hidden * 2),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    ).contiguous()
+    masked_m = torch.tensor(masked_values, device=device, dtype=torch.int32)
+
+    def call_kernel() -> tuple[torch.Tensor, torch.Tensor]:
+        output = torch.empty(
+            (num_experts, num_tokens, hidden),
+            device=device,
+            dtype=torch.float8_e4m3fn,
+        )
+        output_scale = torch.empty(
+            (num_experts, num_tokens, hidden // 128),
+            device=device,
+            dtype=torch.float32,
+        )
+        output.view(torch.uint8).zero_()
+        output_scale.zero_()
+        silu_and_mul_masked_post_quant(
+            input,
+            output,
+            output_scale,
+            128,
+            masked_m,
+            scale_ue8m0=False,
+            topk=8,
+            transposed=False,
+            swiglu_limit=swiglu_limit,
+            swizzle=False,
+        )
+        torch.musa.synchronize()
+        return output, output_scale
+
+    expected, expected_scale = call_kernel()
+    actual, actual_scale = call_kernel()
+    torch.testing.assert_close(
+        actual.view(torch.uint8).cpu(),
+        expected.view(torch.uint8).cpu(),
+        rtol=0,
+        atol=0,
+        msg=f"{name} output is not repeat deterministic",
+    )
+    torch.testing.assert_close(
+        actual_scale.cpu(),
+        expected_scale.cpu(),
+        rtol=0,
+        atol=0,
+        msg=f"{name} scale is not repeat deterministic",
+    )
+    for expert, valid_rows in enumerate(masked_values):
+        if valid_rows < num_tokens:
+            torch.testing.assert_close(
+                expected[expert, valid_rows:].view(torch.uint8).cpu(),
+                torch.zeros(
+                    (num_tokens - valid_rows, hidden),
+                    dtype=torch.uint8,
+                ),
+                rtol=0,
+                atol=0,
+                msg=f"{name} invalid output rows changed",
+            )
+            torch.testing.assert_close(
+                expected_scale[expert, valid_rows:].cpu(),
+                torch.zeros((num_tokens - valid_rows, hidden // 128)),
+                rtol=0,
+                atol=0,
+                msg=f"{name} invalid scale rows changed",
+            )
+
+
+def test_original_jit_masked_swiglu_quant_compiles_on_musa(monkeypatch) -> None:
+    device = get_musa_device()
+    monkeypatch.setenv("SGLANG_DSV4_MUSA_SWIGLU_QUANT_OPT_IN", "0")
+
+    _run_jit_masked_swiglu_quant_compile_case(
+        "small_no_limit",
+        device,
+        num_experts=4,
+        num_tokens=8,
+        hidden=256,
+        masked_values=[0, 1, 5, 8],
+        swiglu_limit=None,
+    )
+    _run_jit_masked_swiglu_quant_compile_case(
+        "small_limit",
+        device,
+        num_experts=4,
+        num_tokens=8,
+        hidden=256,
+        masked_values=[3, 0, 8, 2],
+        swiglu_limit=10.0,
+    )
+    _run_jit_masked_swiglu_quant_compile_case(
+        "ep_decode_like",
+        device,
+        num_experts=256,
+        num_tokens=16,
+        hidden=7168,
+        masked_values=[0, 1, 2, 3, 4, 5, 6, 7] * 32,
+        swiglu_limit=10.0,
+    )
 
 
 def test_tilekernels_per_token_fp8_quant_respects_row_threshold() -> None:

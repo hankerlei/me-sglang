@@ -190,6 +190,14 @@ def _try_tile_swiglu_expert_post_quant_musa(
     masked_m: torch.Tensor,
     swiglu_limit: Optional[float],
 ) -> bool:
+    # The packed TileKernels route below builds a compact expert-token list via
+    # bool-mask indexing. On MUSA this lowers to aten::nonzero/AddBaseSumFusedNonzero
+    # plus host-visible count handling, which is too expensive for EP decode.
+    # Keep this helper CPU-test-only until a native masked kernel consumes
+    # masked_m directly without materializing valid rows.
+    if input.device.type == "musa":
+        return False
+
     if input.dim() != 3 or output.dim() != 3 or output_scale.dim() != 3:
         return False
     if masked_m.dim() != 1 or masked_m.shape[0] != input.shape[0]:
