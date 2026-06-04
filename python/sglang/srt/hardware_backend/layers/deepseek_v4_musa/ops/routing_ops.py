@@ -44,6 +44,7 @@ def _hash_topk_tid2eid_dtype_name(dtype: torch.dtype) -> Optional[str]:
         return "int32"
     return None
 
+
 def _try_tilelang_hash_topk_musa(
     router_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -56,10 +57,11 @@ def _try_tilelang_hash_topk_musa(
     input_dtype = _hash_topk_input_dtype_name(router_logits.dtype)
     if input_dtype is None or router_logits.dim() != 2:
         return None
+    input_ids_dtype = _hash_topk_tid2eid_dtype_name(input_ids.dtype)
     tid2eid_dtype = _hash_topk_tid2eid_dtype_name(tid2eid.dtype)
     if input_ids.dim() != 1 or tid2eid.dim() != 2:
         return None
-    if input_ids.dtype != torch.int64 or tid2eid_dtype is None:
+    if input_ids_dtype is None or tid2eid_dtype is None:
         return None
     if input_ids.shape[0] != router_logits.shape[0]:
         return None
@@ -77,6 +79,7 @@ def _try_tilelang_hash_topk_musa(
                 topk,
                 num_fused_shared_experts,
                 input_dtype=input_dtype,
+                input_ids_dtype=input_ids_dtype,
                 tid2eid_dtype=tid2eid_dtype,
             )
         elif os.environ.get("SGLANG_OPT_HASH_TOPK_WARP_BLOCK", "0") == "1" and output_topk <= 128:
@@ -85,6 +88,7 @@ def _try_tilelang_hash_topk_musa(
                 num_fused_shared_experts,
                 threads=128,
                 input_dtype=input_dtype,
+                input_ids_dtype=input_ids_dtype,
                 tid2eid_dtype=tid2eid_dtype,
             )
         elif os.environ.get("SGLANG_OPT_HASH_TOPK_WARP_BLOCK", "0") == "1" and output_topk <= 256:
@@ -93,6 +97,7 @@ def _try_tilelang_hash_topk_musa(
                 num_fused_shared_experts,
                 threads=256,
                 input_dtype=input_dtype,
+                input_ids_dtype=input_ids_dtype,
                 tid2eid_dtype=tid2eid_dtype,
             )
         else:
@@ -105,6 +110,7 @@ def _try_tilelang_hash_topk_musa(
                 num_fused_shared_experts,
                 threads=threads,
                 input_dtype=input_dtype,
+                input_ids_dtype=input_ids_dtype,
                 tid2eid_dtype=tid2eid_dtype,
             )
         kernel(
@@ -136,8 +142,8 @@ def _tilelang_hash_topk_miss_reason(
         return f"input_ids must be 1D, got shape={tuple(input_ids.shape)}"
     if tid2eid.dim() != 2:
         return f"tid2eid must be 2D, got shape={tuple(tid2eid.shape)}"
-    if input_ids.dtype != torch.int64:
-        return f"input_ids must be int64, got {input_ids.dtype}"
+    if input_ids.dtype not in (torch.int32, torch.int64):
+        return f"input_ids must be int32 or int64, got {input_ids.dtype}"
     if _hash_topk_tid2eid_dtype_name(tid2eid.dtype) is None:
         return f"tid2eid must be int32 or int64, got {tid2eid.dtype}"
     if input_ids.shape[0] != router_logits.shape[0]:
@@ -320,7 +326,7 @@ def hash_topk_musa(
             routed_scaling_factor,
         ),
     )
-    routed_ids = tid2eid[input_ids].to(torch.int64)
+    routed_ids = tid2eid[input_ids.long()].to(torch.int64)
     routed_scores = _sqrtsoftplus(router_logits).gather(1, routed_ids).to(torch.float32)
     routed_scores = _normalize_topk_weights_musa(routed_scores)
 

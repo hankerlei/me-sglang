@@ -323,6 +323,36 @@ def test_hash_topk_musa_invokes_tilelang_fixed_expert_path(monkeypatch) -> None:
     torch.testing.assert_close(ids, torch.full((2, 2), 7, dtype=torch.int64), rtol=0, atol=0)
 
 
+def test_hash_topk_musa_keeps_int32_input_ids_for_tilelang(monkeypatch) -> None:
+    calls = []
+
+    def fake_try_tilelang_hash_topk_musa(
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        tid2eid: torch.Tensor,
+        num_fused_shared_experts: int,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(input_ids)
+        return (
+            torch.full((router_logits.shape[0], tid2eid.shape[1]), 0.5, dtype=torch.float32),
+            torch.full((router_logits.shape[0], tid2eid.shape[1]), 7, dtype=torch.int64),
+        )
+
+    monkeypatch.setattr(MUSA_OPS, "_try_tilelang_hash_topk_musa", fake_try_tilelang_hash_topk_musa)
+
+    weights, ids = hash_topk_musa(
+        torch.zeros((2, 8), dtype=torch.float32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+    )
+
+    assert len(calls) == 1
+    assert calls[0].dtype == torch.int32
+    torch.testing.assert_close(weights, torch.full((2, 2), 0.5, dtype=torch.float32), rtol=0, atol=0)
+    torch.testing.assert_close(ids, torch.full((2, 2), 7, dtype=torch.int64), rtol=0, atol=0)
+
+
 def test_hash_topk_musa_invokes_tilelang_fixed_expert_path_with_shared(monkeypatch) -> None:
     calls = []
 
