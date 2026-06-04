@@ -2378,6 +2378,150 @@ def _tilelang_compress_fused_norm_rope_inplace_kernel(
 
     return compress_fused_norm_rope_inplace_kernel
 
+
+@lru_cache(maxsize=None)
+def _tilelang_compress_fused_norm_rope_prefill_inplace_kernel(
+    hidden_size: int,
+    rope_dim: int,
+    kv_dtype: torch.dtype,
+    positions_dtype: str = "int32",
+    threads: int = 256,
+):
+    import tilelang
+    import tilelang.language as T
+
+    num_tokens = T.dynamic("num_tokens")
+    num_positions = T.dynamic("num_positions")
+    num_compress_rows = T.dynamic("num_compress_rows")
+    compress_rows_stride = T.dynamic("compress_rows_stride")
+    half_dim = rope_dim // 2
+    nope_dim = hidden_size - rope_dim
+    tl_dtype = T.float32 if kv_dtype == torch.float32 else T.bfloat16
+    tl_positions_dtype = T.int32 if positions_dtype.lower().strip() == "int32" else T.int64
+    weight_stride = T.dynamic("weight_stride")
+    freqs_pos_stride = T.dynamic("freqs_pos_stride")
+    freqs_pair_stride = T.dynamic("freqs_pair_stride")
+    freqs_component_stride = T.dynamic("freqs_component_stride")
+    warps_per_cta = threads // 32
+
+    if hidden_size % 32 == 0 and half_dim <= 32:
+        @_tilelang_jit(
+            tilelang,
+            f"dsv4_compress_norm_rope_prefill_warp_h{hidden_size}_r{rope_dim}_{str(kv_dtype).split('.')[-1]}_{positions_dtype}_dynstride_t{threads}",
+        )
+        def compress_fused_norm_rope_prefill_inplace_kernel(
+            kv: T.Tensor[(num_tokens, hidden_size), tl_dtype],
+            weight: T.StridedTensor[(hidden_size,), (weight_stride,), tl_dtype],
+            freqs_real_imag: T.StridedTensor[
+                (num_positions, half_dim, 2),
+                (freqs_pos_stride, freqs_pair_stride, freqs_component_stride),
+                T.float32,
+            ],
+            compress_rows: T.StridedTensor[(num_compress_rows, 4), (compress_rows_stride, 1), tl_positions_dtype],
+            eps: T.float32,
+        ):
+            with T.Kernel(T.ceildiv(num_compress_rows, warps_per_cta), threads=threads) as block_id:
+                tx = T.get_thread_binding()
+                lane = tx % 32
+                warp = tx // 32
+                row_id = block_id * warps_per_cta + warp
+                partial_sumsq = T.alloc_local((1,), T.float32)
+
+                if row_id < num_compress_rows:
+                    ragged_id = compress_rows[row_id, 0]
+                    pos = compress_rows[row_id, 2]
+                    partial_sumsq[0] = 0.0
+                    for col_base in T.serial(0, hidden_size, 32):
+                        col = col_base + lane
+                        value = T.cast(kv[ragged_id, col], T.float32)
+                        partial_sumsq[0] += value * value
+
+                    partial_sumsq[0] = T.warp_reduce_sum(partial_sumsq[0])
+                    partial_sumsq[0] = T.rsqrt(partial_sumsq[0] / float(hidden_size) + eps)
+
+                    if nope_dim > 0:
+                        for col_base in T.serial(0, nope_dim, 32):
+                            col = col_base + lane
+                            if col < nope_dim:
+                                value = T.cast(kv[ragged_id, col], T.float32) * partial_sumsq[0] * T.cast(weight[col], T.float32)
+                                kv[ragged_id, col] = T.cast(value, tl_dtype)
+
+                    if lane < half_dim:
+                        even_col = nope_dim + lane * 2
+                        odd_col = even_col + 1
+                        even = T.cast(kv[ragged_id, even_col], T.float32) * partial_sumsq[0] * T.cast(weight[even_col], T.float32)
+                        odd = T.cast(kv[ragged_id, odd_col], T.float32) * partial_sumsq[0] * T.cast(weight[odd_col], T.float32)
+                        c = freqs_real_imag[pos, lane, 0]
+                        s = freqs_real_imag[pos, lane, 1]
+                        kv[ragged_id, even_col] = T.cast(even * c - odd * s, tl_dtype)
+                        kv[ragged_id, odd_col] = T.cast(even * s + odd * c, tl_dtype)
+
+        return compress_fused_norm_rope_prefill_inplace_kernel
+
+    @_tilelang_jit(
+        tilelang,
+        f"dsv4_compress_norm_rope_prefill_local_h{hidden_size}_r{rope_dim}_{str(kv_dtype).split('.')[-1]}_{positions_dtype}_dynstride_t{threads}",
+    )
+    def compress_fused_norm_rope_prefill_inplace_kernel(
+        kv: T.Tensor[(num_tokens, hidden_size), tl_dtype],
+        weight: T.StridedTensor[(hidden_size,), (weight_stride,), tl_dtype],
+        freqs_real_imag: T.StridedTensor[
+            (num_positions, half_dim, 2),
+            (freqs_pos_stride, freqs_pair_stride, freqs_component_stride),
+            T.float32,
+        ],
+        compress_rows: T.StridedTensor[(num_compress_rows, 4), (compress_rows_stride, 1), tl_positions_dtype],
+        eps: T.float32,
+    ):
+        with T.Kernel(num_compress_rows, threads=threads) as row_id:
+            tx = T.get_thread_binding()
+            lane = tx % 32
+            warp = tx // 32
+            ragged_id = compress_rows[row_id, 0]
+            pos = compress_rows[row_id, 2]
+            partial_sumsq = T.alloc_local((1,), T.float32)
+            warp_sumsq = T.alloc_shared((warps_per_cta,), T.float32)
+
+            partial_sumsq[0] = 0.0
+            for col_base in T.serial(0, hidden_size, threads):
+                col = col_base + tx
+                if col < hidden_size:
+                    value = T.cast(kv[ragged_id, col], T.float32)
+                    partial_sumsq[0] += value * value
+
+            partial_sumsq[0] = T.warp_reduce_sum(partial_sumsq[0])
+            if lane == 0:
+                warp_sumsq[warp] = partial_sumsq[0]
+            T.sync_threads()
+
+            partial_sumsq[0] = T.if_then_else(tx < warps_per_cta, warp_sumsq[tx], 0.0)
+            if warp == 0:
+                partial_sumsq[0] = T.warp_reduce_sum(partial_sumsq[0])
+                if lane == 0:
+                    warp_sumsq[0] = T.rsqrt(partial_sumsq[0] / float(hidden_size) + eps)
+            T.sync_threads()
+
+            if nope_dim > 0:
+                for col_base in T.serial(0, nope_dim, threads):
+                    col = col_base + tx
+                    if col < nope_dim:
+                        value = T.cast(kv[ragged_id, col], T.float32) * warp_sumsq[0] * T.cast(weight[col], T.float32)
+                        kv[ragged_id, col] = T.cast(value, tl_dtype)
+
+            for pair_base in T.serial(0, half_dim, threads):
+                pair_idx = pair_base + tx
+                if pair_idx < half_dim:
+                    even_col = nope_dim + pair_idx * 2
+                    odd_col = even_col + 1
+                    even = T.cast(kv[ragged_id, even_col], T.float32) * warp_sumsq[0] * T.cast(weight[even_col], T.float32)
+                    odd = T.cast(kv[ragged_id, odd_col], T.float32) * warp_sumsq[0] * T.cast(weight[odd_col], T.float32)
+                    c = freqs_real_imag[pos, pair_idx, 0]
+                    s = freqs_real_imag[pos, pair_idx, 1]
+                    kv[ragged_id, even_col] = T.cast(even * c - odd * s, tl_dtype)
+                    kv[ragged_id, odd_col] = T.cast(even * s + odd * c, tl_dtype)
+
+    return compress_fused_norm_rope_prefill_inplace_kernel
+
 __all__ = [
     '_tilelang_rmsnorm_self_kernel',
     '_tilelang_rmsnorm_self_strided_kernel',
@@ -2392,4 +2536,5 @@ __all__ = [
     '_tilelang_rope_inplace_flat_kernel',
     '_tilelang_fused_norm_rope_inplace_kernel',
     '_tilelang_compress_fused_norm_rope_inplace_kernel',
+    '_tilelang_compress_fused_norm_rope_prefill_inplace_kernel',
 ]

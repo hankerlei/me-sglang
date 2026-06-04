@@ -969,6 +969,53 @@ def test_compress_fused_norm_rope_prefill_inplace_musa_real_tilelang_handles_fp3
     expected[ragged_ids] = normalized.to(kv.dtype)
     torch.testing.assert_close(got.cpu(), expected, rtol=1e-4, atol=1e-4)
 
+def test_compress_fused_norm_rope_prefill_inplace_musa_real_tilelang_fallbacks_h256_r64_on_musa(
+    monkeypatch,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(2026060402)
+    num_tokens = 768
+    hidden_size = 256
+    rope_dim = 64
+    kv = (torch.randn((num_tokens, hidden_size), device=device) * 0.2).to(torch.bfloat16)
+    weight = (torch.randn((hidden_size,), device=device) * 0.2 + 1.0).to(torch.bfloat16)
+    freqs = torch.polar(
+        torch.ones((num_tokens + 4, rope_dim // 2), device=device, dtype=torch.float32),
+        torch.linspace(
+            0.0,
+            0.25,
+            steps=(num_tokens + 4) * (rope_dim // 2),
+            device=device,
+            dtype=torch.float32,
+        ).reshape(num_tokens + 4, rope_dim // 2),
+    )
+    rows = [(i, 0, i, 0) for i in range(3, num_tokens, 4)]
+    compress_plan = _pack_prefill_rows(rows).to(device)
+
+    def fail_direct(*_args, **_kwargs):
+        raise AssertionError("h256/r64 must not use the direct prefill TileLang path")
+
+    monkeypatch.setattr(
+        MUSA_OPS,
+        "_tilelang_compress_fused_norm_rope_prefill_inplace_kernel",
+        fail_direct,
+    )
+
+    got = kv.clone()
+    MUSA_OPS.compress_fused_norm_rope_prefill_inplace_musa(
+        got, weight, 1e-5, freqs, compress_plan
+    )
+
+    expected = kv.clone()
+    ragged_ids = torch.tensor([row[0] for row in rows], device=device, dtype=torch.long)
+    positions = torch.tensor([row[2] for row in rows], device=device, dtype=torch.int32)
+    transformed = expected.index_select(0, ragged_ids).clone()
+    MUSA_OPS.fused_norm_rope_inplace_musa(transformed, weight, 1e-5, freqs, positions)
+    expected.index_copy_(0, ragged_ids, transformed)
+    torch.musa.synchronize()
+    torch.testing.assert_close(got.cpu(), expected.cpu(), rtol=0, atol=0)
+
 def test_fused_rope_musa_real_tilelang_handles_p8_int32_positions_on_musa() -> None:
     if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
         pytest.skip("set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 to run real TileLang MUSA kernel validation")

@@ -31,6 +31,7 @@ from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.mhc_ops import (
 )
 from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.norm_rope_ops import (
     _try_tilelang_rope_hadamard_inplace_musa,
+    compress_fused_norm_rope_prefill_inplace_musa,
     fused_rope_musa,
     rmsnorm_self_musa,
 )
@@ -323,6 +324,65 @@ def test_operator_bench_norm_rope_acceptance() -> None:
 
     rope_stats = _bench_device_ms(lambda: fused_rope_musa(q_rope, k_rope, freqs, positions))
     _record_result("fused_rope_qk_64_b1_8192", rope_stats, budget_ms=6.0)
+
+
+def test_operator_bench_compress_fused_norm_rope_prefill_acceptance() -> None:
+    device = _require_operator_benchmark_env()
+    _configure_production_like_env()
+    torch.manual_seed(2026060401)
+    num_tokens = int(os.environ.get("SGLANG_DSV4_OPERATOR_BENCH_NORM_ROPE_TOKENS", _PREFILL_TOKENS))
+    compress_ratio = int(os.environ.get("SGLANG_DSV4_OPERATOR_BENCH_NORM_ROPE_COMPRESS_RATIO", "4"))
+    seq_len_target = int(os.environ.get("SGLANG_DSV4_OPERATOR_BENCH_NORM_ROPE_SEQ_LEN", "32768"))
+    prefix_len = max(0, seq_len_target - num_tokens)
+    hidden_size = 512
+    rope_dim = 64
+    kv = (torch.randn((num_tokens, hidden_size), device=device) * 0.2).to(torch.bfloat16)
+    weight = (torch.randn((hidden_size,), device=device) * 0.2 + 1.0).to(torch.bfloat16)
+    freqs = _make_freqs(device, max(seq_len_target + 1, num_tokens + 1), rope_dim)
+    rows = []
+    effective_window = compress_ratio * (2 if compress_ratio == 4 else 1)
+    for ragged_id in range(num_tokens):
+        position = prefix_len + ragged_id
+        if (position + 1) % compress_ratio == 0:
+            rows.append(
+                (
+                    ragged_id,
+                    0,
+                    position,
+                    effective_window - min(ragged_id + 1, effective_window),
+                )
+            )
+    compress_plan = _pack_prefill_rows(rows, device)
+
+    def run() -> None:
+        work = kv.clone()
+        compress_fused_norm_rope_prefill_inplace_musa(
+            work, weight, 1e-5, freqs, compress_plan
+        )
+
+    run()
+    _sync()
+    stats_obj = _bench_device_ms(run)
+    logical_bytes = len(rows) * (hidden_size * 2 * 4 + (rope_dim // 2) * 8 + 16)
+    _record_result(
+        f"compress_fused_norm_rope_prefill_h512_r64_c{compress_ratio}_b1_{num_tokens}",
+        stats_obj,
+        budget_ms=0.30,
+        metadata=_shape_metadata(
+            shape={
+                "tokens": num_tokens,
+                "compress_rows": len(rows),
+                "hidden_size": hidden_size,
+                "rope_dim": rope_dim,
+                "compress_ratio": compress_ratio,
+                "seq_len": seq_len_target,
+            },
+            dispatch_branch="compress_fused_norm_rope_prefill_direct_tilelang",
+            logical_bytes=logical_bytes,
+            trace_kernel="dsv4_compress_norm_rope_prefill_warp",
+            stats_obj=stats_obj,
+        ),
+    )
 
 
 def test_operator_bench_c4_indexer_rope_hadamard_acceptance() -> None:
