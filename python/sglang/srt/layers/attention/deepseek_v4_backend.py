@@ -997,17 +997,27 @@ class DeepseekV4AttnBackend(
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
 
+            q_heads = q.shape[2] if q.ndim == 4 else q.shape[1]
+            force_c4_kvcache = (
+                compress_ratio == 4
+                and envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL_C4_KVCACHE.get()
+            )
             use_sparse_prefill = (
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
-                and compress_ratio in (0, 128)
+                and not force_c4_kvcache
+                and compress_ratio in (0, 4, 128)
                 and q.ndim in (3, 4)
-                and (q.shape[2] if q.ndim == 4 else q.shape[1]) in (8, 16)
+                and (
+                    q_heads in (8, 16)
+                    if compress_ratio in (0, 128)
+                    else q_heads == 64
+                )
                 and q.shape[-1] == self.head_dim_v
                 and q.shape[0] % 4 == 0
             )
-            # Keep C4 on the original paged-cache FlashMLA path. H8/H16
-            # C0/C128 sparse prefill is opt-in only until small-input E2E
-            # correctness is guarded.
+            # C0/C128 use local H8/H16 seq-pack. C4 keeps the historical H64
+            # padded q because the sparse fallback path does not yet support
+            # local-head C4 inputs.
             if (
                 forward_batch.forward_mode.is_extend_without_speculative()
                 and use_sparse_prefill
