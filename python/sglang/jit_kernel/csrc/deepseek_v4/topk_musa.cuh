@@ -11,8 +11,8 @@
 namespace {
 
 constexpr uint32_t kTopK = 512;
-constexpr uint32_t kBlockSize = 1024;
-constexpr uint32_t kSMEM = 16 * 1024 * sizeof(uint32_t);  // 64KB dynamic candidate storage.
+constexpr uint32_t kBlockSize = 512;
+constexpr uint32_t kSMEM = 12 * 1024 * sizeof(uint32_t);  // 48KB dynamic candidate storage.
 constexpr uint32_t kRadix = 256;
 constexpr uint32_t kHistGroups = 4;
 constexpr uint32_t kHistGroupThreads = kBlockSize / kHistGroups;
@@ -40,6 +40,15 @@ SGL_DEVICE uint32_t convert_to_uint32(float x) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+SGL_DEVICE uint32_t warp_inclusive_sum_musa(uint32_t lane_id, uint32_t value) {
+#pragma unroll
+  for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+    const uint32_t other = __shfl_up_sync(0xFFFFFFFF, value, offset);
+    if (lane_id >= offset) value += other;
+  }
+  return value;
+}
+
 SGL_DEVICE int32_t page_to_indices(const int32_t* __restrict__ page_table, int32_t raw_index, uint32_t page_bits) {
   const uint32_t mask = (1u << page_bits) - 1u;
   const uint32_t i = static_cast<uint32_t>(raw_index);
@@ -62,17 +71,19 @@ SGL_DEVICE void naive_transform_musa(
   }
 }
 
+template <bool kRegisterThresholdScan>
 SGL_DEVICE void radix_topk_musa_split_hist(const float* __restrict__ input, int32_t* __restrict__ output, const uint32_t length) {
   constexpr uint32_t SMEM_INPUT_SIZE = kSMEM / (2 * sizeof(int32_t));
-
   alignas(128) __shared__ uint32_t _s_histogram_buf[2][kRadix + 32];
   alignas(128) __shared__ uint32_t s_group_hist[kHistGroups][kRadix + 32];
   alignas(128) __shared__ uint32_t s_counter;
   alignas(128) __shared__ uint32_t s_threshold_bin_id;
+  alignas(128) __shared__ uint32_t s_threshold_above_next;
   alignas(128) __shared__ uint32_t s_num_input[2];
   alignas(128) __shared__ uint32_t s_sub_bin24_min;
   alignas(128) __shared__ uint32_t s_sub_bin24_max;
   alignas(128) __shared__ int32_t s_last_remain;
+  alignas(128) __shared__ uint32_t s_warp_sum[kRadix / 32];
 
   extern __shared__ uint32_t s_input_idx[][kSMEM / (2 * sizeof(int32_t))];
 
@@ -81,21 +92,84 @@ SGL_DEVICE void radix_topk_musa_split_hist(const float* __restrict__ input, int3
   auto& s_histogram = _s_histogram_buf[0];
 
   const auto run_cumsum = [&] {
-#pragma unroll 8
-    for (int32_t i = 0; i < 8; ++i) {
+    if (tx < kRadix) {
+      const uint32_t lane_id = tx & 31u;
+      const uint32_t warp_id = tx >> 5;
+      const uint32_t value = s_histogram[tx];
+      const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, value);
+      if (lane_id == 31u) s_warp_sum[warp_id] = warp_inc;
+    }
+    __syncthreads_lm();
+
+    if (tx < kRadix) {
+      const uint32_t lane_id = tx & 31u;
+      const uint32_t warp_id = tx >> 5;
+      uint32_t total = 0;
+      uint32_t inter_prefix = 0;
+#pragma unroll
+      for (uint32_t i = 0; i < kRadix / 32; ++i) {
+        const uint32_t part = s_warp_sum[i];
+        total += part;
+        if (i < warp_id) inter_prefix += part;
+      }
+      const uint32_t value = s_histogram[tx];
+      const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, value);
+      s_histogram[tx] = total - (inter_prefix + warp_inc) + value;
+    } else if (tx == kRadix) {
+      s_histogram[kRadix] = 0;
+    }
+    __syncthreads_lm();
+  };
+
+  const auto find_threshold_from_hist = [&](uint32_t target, int32_t reset_slot, bool reset_counter, bool set_last_remain) {
+    if constexpr (kRegisterThresholdScan) {
       if (tx < kRadix) {
-        const auto j = 1 << i;
-        const auto k = i & 1;
-        auto value = _s_histogram_buf[k][tx];
-        if (tx + j < kRadix) value += _s_histogram_buf[k][tx + j];
-        _s_histogram_buf[k ^ 1][tx] = value;
+        const uint32_t lane_id = tx & 31u;
+        const uint32_t warp_id = tx >> 5;
+        const uint32_t count = s_histogram[tx];
+        const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, count);
+        if (lane_id == 31u) s_warp_sum[warp_id] = warp_inc;
+      }
+      __syncthreads_lm();
+
+      if (tx < kRadix) {
+        const uint32_t lane_id = tx & 31u;
+        const uint32_t warp_id = tx >> 5;
+        uint32_t total = 0;
+        uint32_t inter_prefix = 0;
+#pragma unroll
+        for (uint32_t i = 0; i < kRadix / 32; ++i) {
+          const uint32_t part = s_warp_sum[i];
+          total += part;
+          if (i < warp_id) inter_prefix += part;
+        }
+        const uint32_t count = s_histogram[tx];
+        const uint32_t prefix = inter_prefix + warp_inclusive_sum_musa(lane_id, count);
+        const uint32_t above = total - prefix + count;
+        const uint32_t above_next = above - count;
+        if (above > target && above_next <= target) {
+          s_threshold_bin_id = tx;
+          s_threshold_above_next = above_next;
+          if (reset_slot >= 0) s_num_input[reset_slot] = 0;
+          if (reset_counter) s_counter = 0;
+          if (set_last_remain) s_last_remain = target - above_next;
+        }
+      }
+      __syncthreads_lm();
+    } else {
+      run_cumsum();
+      if (tx < kRadix && s_histogram[tx] > target && s_histogram[tx + 1] <= target) {
+        s_threshold_bin_id = tx;
+        s_threshold_above_next = s_histogram[tx + 1];
+        if (reset_slot >= 0) s_num_input[reset_slot] = 0;
+        if (reset_counter) s_counter = 0;
+        if (set_last_remain) s_last_remain = target - s_histogram[tx + 1];
       }
       __syncthreads_lm();
     }
   };
 
-  // Stage 1: split coarse histogram. This keeps the NV-compatible radix logic
-  // but reduces shared-atomic contention on MUSA versus one global histogram.
+  // Stage 1: split coarse histogram to reduce shared-atomic contention on MUSA.
   for (uint32_t i = tx; i < kHistGroups * (kRadix + 32); i += kBlockSize) {
     reinterpret_cast<uint32_t*>(s_group_hist)[i] = 0;
   }
@@ -116,16 +190,10 @@ SGL_DEVICE void radix_topk_musa_split_hist(const float* __restrict__ input, int3
   }
   __syncthreads_lm();
 
-  run_cumsum();
-  if (tx < kRadix && s_histogram[tx] > remain_topk && s_histogram[tx + 1] <= remain_topk) {
-    s_threshold_bin_id = tx;
-    s_num_input[0] = 0;
-    s_counter = 0;
-  }
-  __syncthreads_lm();
+  find_threshold_from_hist(remain_topk, 0, true, false);
 
   const auto threshold_bin_0 = s_threshold_bin_id;
-  remain_topk -= s_histogram[threshold_bin_0 + 1];
+  remain_topk -= s_threshold_above_next;
   if (remain_topk == 0) {
     for (uint32_t idx = tx; idx < length; idx += kBlockSize) {
       const uint32_t bin = convert_to_uint8(input[idx]);
@@ -198,16 +266,10 @@ SGL_DEVICE void radix_topk_musa_split_hist(const float* __restrict__ input, int3
     const auto raw_num_input = s_num_input[r_idx];
     const auto num_input = raw_num_input < SMEM_INPUT_SIZE ? raw_num_input : SMEM_INPUT_SIZE;
 
-    run_cumsum();
-    if (tx < kRadix && s_histogram[tx] > remain_topk && s_histogram[tx + 1] <= remain_topk) {
-      s_threshold_bin_id = tx;
-      s_num_input[r_idx ^ 1] = 0;
-      s_last_remain = remain_topk - s_histogram[tx + 1];
-    }
-    __syncthreads_lm();
+    find_threshold_from_hist(remain_topk, r_idx ^ 1, false, true);
 
     const auto threshold_bin = s_threshold_bin_id;
-    remain_topk -= s_histogram[threshold_bin + 1];
+    remain_topk -= s_threshold_above_next;
 
     if (remain_topk == 0) {
       for (uint32_t i = tx; i < num_input; i += kBlockSize) {
@@ -252,7 +314,7 @@ SGL_DEVICE void radix_topk_musa_split_hist(const float* __restrict__ input, int3
   }
 }
 
-__global__ void topk_512_transform_musa_candidate(const MusaTopK512Params params) {
+__global__ void topk_512_transform_musa(const MusaTopK512Params params) {
   const uint32_t tx = threadIdx.x;
   const uint32_t work_id = blockIdx.x;
   const uint32_t seq_len = static_cast<uint32_t>(params.seq_lens[work_id]);
@@ -267,7 +329,7 @@ __global__ void topk_512_transform_musa_candidate(const MusaTopK512Params params
   }
 
   __shared__ int32_t s_topk_indices[kTopK];
-  radix_topk_musa_split_hist(score_ptr, s_topk_indices, seq_len);
+  radix_topk_musa_split_hist<true>(score_ptr, s_topk_indices, seq_len);
   if (tx < kTopK) {
     const int32_t raw_index = s_topk_indices[tx];
     page_indices_ptr[tx] = page_to_indices(page_ptr, raw_index, params.page_bits);
@@ -286,7 +348,7 @@ void setup_kernel_smem_once(host::DebugInfo where = {}) {
 }
 
 struct MusaTopK512Kernel {
-  static constexpr auto kernel = topk_512_transform_musa_candidate;
+  static constexpr auto kernel = topk_512_transform_musa;
 
   static void transform(
       const tvm::ffi::TensorView scores,
