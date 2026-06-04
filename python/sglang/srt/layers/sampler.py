@@ -496,15 +496,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 
     if sampling_seed is None:
-        if _is_musa:
-            try:
-                sampled_index = torch.multinomial(probs_sort, num_samples=1)
-            except Exception:
-                # Fallback: run multinomial on CPU and continue (keeps original sampling logic).
-                ps_cpu = probs_sort.detach().to(torch.float32).cpu()
-                sampled_index = torch.multinomial(ps_cpu, num_samples=1).to(probs_sort.device)
-        else:
-            sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        sampled_index = torch.multinomial(probs_sort, num_samples=1)
     else:
         # NOTE: when using top-k/top-p/min-p sampling, we need to modify probs before we
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
@@ -516,7 +508,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         sampled_index = multinomial_with_seed(logprobs, sampling_seed, positions)
 
     # int32 range is enough to represent the token ids
-    probs_idx = probs_idx.to(torch.int32)
+    probs_idx = probs_idx.to(torch.int64)
     batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(-1)
     return batch_next_token_ids
 
@@ -627,21 +619,13 @@ def sampling_from_probs_torch(
     Note: For deterministic sampling from logprobs, use Sampler._sample_from_logprobs instead.
     """
     if sampling_seed is None:
-        if _is_musa:
-            try:
-                sampled_index = torch.multinomial(probs, num_samples=1)
-            except Exception:
-                # Fallback: run multinomial on CPU and continue.
-                probs_cpu = probs.detach().to(torch.float32).cpu()
-                sampled_index = torch.multinomial(probs_cpu, num_samples=1).to(probs.device)
-        else:
-            sampled_index = torch.multinomial(probs, num_samples=1)
+        sampled_index = torch.multinomial(probs, num_samples=1)
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
         sampled_index = multinomial_with_seed(
             torch.log(probs), sampling_seed, positions
         )
-    batch_next_token_ids = sampled_index.view(-1).to(torch.int32)
+    batch_next_token_ids = sampled_index.view(-1).to(torch.int64)
     return batch_next_token_ids
 
 
