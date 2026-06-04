@@ -14,6 +14,7 @@ def _tilelang_pack_store_flashmla_cache_nv_block_kernel(
     page_size: int,
     input_base_offset: int,
     input_row_stride: int,
+    compile_profile: str = "dsa_full",
 ):
     import tilelang
     import tilelang.language as T
@@ -288,6 +289,7 @@ def _tilelang_pack_store_flashmla_cache_decode_x4_fp32_kernel(
     page_size: int,
     input_base_offset: int,
     input_row_stride: int,
+    compile_profile: str = "dsa_full",
 ):
     import tilelang
     import tilelang.language as T
