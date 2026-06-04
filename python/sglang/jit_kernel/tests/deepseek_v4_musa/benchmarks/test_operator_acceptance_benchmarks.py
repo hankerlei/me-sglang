@@ -13,7 +13,7 @@ import statistics as stats
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import pytest
 import torch
@@ -63,6 +63,7 @@ class BenchResult:
     budget_ms: float
     passed_budget: bool
     stats: BenchStats
+    metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -134,12 +135,19 @@ def _bench_device_ms(
     )
 
 
-def _record_result(name: str, stats_obj: BenchStats, budget_ms: float) -> None:
+def _record_result(
+    name: str,
+    stats_obj: BenchStats,
+    budget_ms: float,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> None:
     result = BenchResult(
         name=name,
         budget_ms=budget_ms,
         passed_budget=stats_obj.median_ms <= budget_ms,
         stats=stats_obj,
+        metadata=metadata,
     )
     print("OPERATOR_BENCH_RESULT " + json.dumps(asdict(result), sort_keys=True))
     output_path = os.environ.get("SGLANG_DSV4_OPERATOR_BENCH_JSONL")
@@ -153,6 +161,57 @@ def _record_result(name: str, stats_obj: BenchStats, budget_ms: float) -> None:
             f"{name} median {stats_obj.median_ms:.3f} ms exceeds "
             f"budget {budget_ms:.3f} ms"
         )
+
+
+def _logical_gbps(logical_bytes: int, median_ms: float) -> float:
+    if median_ms <= 0.0:
+        return 0.0
+    return float(logical_bytes) / (median_ms * 1.0e6)
+
+
+def _shape_metadata(
+    *,
+    shape: dict[str, int | str | bool],
+    dispatch_branch: str,
+    logical_bytes: int,
+    trace_kernel: str,
+    stats_obj: BenchStats,
+    config: dict[str, int | str | bool] | None = None,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "shape": shape,
+        "dispatch_branch": dispatch_branch,
+        "logical_bytes": int(logical_bytes),
+        "gbps": _logical_gbps(logical_bytes, stats_obj.median_ms),
+        "trace_kernel": trace_kernel,
+    }
+    if config is not None:
+        metadata["config"] = config
+    return metadata
+
+
+def _compress_zero_logical_bytes(num_tokens: int, head_dim: int) -> int:
+    return num_tokens * head_dim * 4
+
+
+def _compress_c4_reduce_logical_bytes(num_rows: int, head_dim: int) -> int:
+    # Per output element: 8 kv + 8 score + 8 ape loads, plus one fp32 output store.
+    return num_rows * head_dim * 25 * 4
+
+
+def _compress_c4_write_logical_bytes(num_rows: int, head_dim: int) -> int:
+    # C4 write copies four fp32 head_dim segments from input to cache.
+    return num_rows * head_dim * 4 * 2 * 4
+
+
+def _compress_c128_reduce_logical_bytes(num_rows: int, head_dim: int) -> int:
+    # Per output element: 128 kv + 128 score + 128 ape loads, plus one fp32 output store.
+    return num_rows * head_dim * 385 * 4
+
+
+def _compress_c128_write_logical_bytes(num_rows: int, head_dim: int) -> int:
+    # C128 write copies two fp32 head_dim segments from input to cache.
+    return num_rows * head_dim * 2 * 2 * 4
 
 
 def _make_mhc_inputs(device: torch.device, num_tokens: int = _PREFILL_TOKENS):
@@ -387,10 +446,46 @@ def test_operator_bench_compress_prefill_acceptance() -> None:
     _sync()
 
     c4_stats = _bench_device_ms(run_c4)
-    _record_result("compress_ratio4_prefill_b1_8192", c4_stats, budget_ms=6.0)
+    c4_rows = int(c4_args[4].compress_plan.shape[0])
+    c4_write_rows = int(c4_args[4].write_plan.shape[0])
+    c4_logical_bytes = (
+        _compress_zero_logical_bytes(_PREFILL_TOKENS, c4_args[5])
+        + _compress_c4_write_logical_bytes(c4_write_rows, c4_args[5])
+        + _compress_c4_reduce_logical_bytes(c4_rows, c4_args[5])
+    )
+    _record_result(
+        "compress_ratio4_prefill_b1_8192",
+        c4_stats,
+        budget_ms=6.0,
+        metadata=_shape_metadata(
+            shape={"tokens": _PREFILL_TOKENS, "head_dim": c4_args[5], "compress_ratio": 4},
+            dispatch_branch="compress_ratio4_prefill_auto",
+            logical_bytes=c4_logical_bytes,
+            trace_kernel="dsv4_c4_prefill_page_reduce/write",
+            stats_obj=c4_stats,
+        ),
+    )
 
     c128_stats = _bench_device_ms(run_c128)
-    _record_result("compress_ratio128_prefill_b1_8192", c128_stats, budget_ms=10.0)
+    c128_rows = int(c128_args[4].compress_plan.shape[0])
+    c128_write_rows = int(c128_args[4].write_plan.shape[0])
+    c128_logical_bytes = (
+        _compress_zero_logical_bytes(_PREFILL_TOKENS, c128_args[5])
+        + _compress_c128_write_logical_bytes(c128_write_rows, c128_args[5])
+        + _compress_c128_reduce_logical_bytes(c128_rows, c128_args[5])
+    )
+    _record_result(
+        "compress_ratio128_prefill_b1_8192",
+        c128_stats,
+        budget_ms=10.0,
+        metadata=_shape_metadata(
+            shape={"tokens": _PREFILL_TOKENS, "head_dim": c128_args[5], "compress_ratio": 128},
+            dispatch_branch="compress_ratio128_prefill_auto",
+            logical_bytes=c128_logical_bytes,
+            trace_kernel="dsv4_c128_prefill_parallel_reduce/write",
+            stats_obj=c128_stats,
+        ),
+    )
 
 
 def test_operator_bench_flashmla_cache_pack_acceptance() -> None:

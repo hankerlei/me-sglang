@@ -7,6 +7,12 @@ from .kernel_common import SELECT_TOPK_BITSET_WORDS, _tilelang_jit, _tilelang_mu
 _COMPRESS_DECODE_COMPILE_PROFILE = "ls"
 _COMPRESS_C128_PREFILL_COMPILE_PROFILE = "ls"
 
+def _compress_c4_cached_reduce_pass_profile(optimization_profile: str) -> str:
+    profile = optimization_profile.strip().lower()
+    if profile in {"longseq", "long_seq", "c4_longseq", "c4_long_seq"}:
+        return "dsa"
+    return profile
+
 @lru_cache(maxsize=None)
 def _tilelang_compress_forward_ratio4_decode_kernel(head_dim: int, threads: int = 128):
     import tilelang
@@ -1075,7 +1081,7 @@ def _tilelang_compress_ratio4_prefill_page_reduce_kernel(head_dim: int, threads:
 def _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel(
     head_dim: int,
     threads: int = 128,
-    compile_profile: str = "ls",
+    compile_profile: str = "longseq",
 ):
     import tilelang
     import tilelang.language as T
@@ -1086,13 +1092,14 @@ def _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel(
     num_compress_rows = T.dynamic("num_compress_rows")
     compress_rows_stride = T.dynamic("compress_rows_stride")
     col_blocks = (head_dim + threads - 1) // threads
+    pass_profile = _compress_c4_cached_reduce_pass_profile(compile_profile)
 
     @_tilelang_jit(
         tilelang,
         f"dsv4_c4_prefill_page_reduce_cached_t{threads}_{compile_profile}",
         pass_configs=_tilelang_musa_burst_reduce_pass_configs(
             tilelang,
-            compile_profile=compile_profile,
+            compile_profile=pass_profile,
         ),
     )
     def compress_ratio4_prefill_page_reduce_cached_kernel(
