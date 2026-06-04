@@ -53,7 +53,11 @@ def _tilelang_pack_store_flashmla_cache_nv_block_kernel(
     @_tilelang_jit(
         tilelang,
         "dsv4_flashmla_cache_pack_store_nv_block_bf16",
-        pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile=compile_profile,
+        ),
     )
     def pack_store_flashmla_cache_nv_block_kernel(
         input_storage: T.Tensor[(num_input_elements,), T.bfloat16],
@@ -330,7 +334,11 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
     @_tilelang_jit(
         tilelang,
         "dsv4_flashmla_cache_pack_store_decode_x4_fp32",
-        pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile=compile_profile,
+        ),
     )
     def pack_store_flashmla_cache_decode_x4_fp32_kernel(
         input_storage: T.Tensor[(num_input_elements,), T.float32],
@@ -2596,6 +2604,7 @@ def _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
     page_bytes: int,
     page_size: int,
     tokens_per_cta: int = 8,
+    compile_profile: str = "default",
     full_tiles: bool = False,
 ):
     import tilelang
@@ -2653,7 +2662,7 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
         tilelang,
         (
             f"dsv4_flashmla_cache_pack_store_prefill_subwarp16_{input_dtype}_"
-            f"x{tokens_per_cta}_{'full' if full_tiles else 'tail'}"
+            f"x{tokens_per_cta}_{compile_profile}_{'full' if full_tiles else 'tail'}"
         ),
         pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
     )

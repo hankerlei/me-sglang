@@ -1072,6 +1072,97 @@ def _tilelang_compress_ratio4_prefill_page_reduce_kernel(head_dim: int, threads:
     return compress_ratio4_prefill_page_reduce_kernel
 
 @lru_cache(maxsize=None)
+def _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel(
+    head_dim: int,
+    threads: int = 128,
+    compile_profile: str = "ls",
+):
+    import tilelang
+    import tilelang.language as T
+
+    num_blocks = T.dynamic("num_blocks")
+    num_tokens = T.dynamic("num_tokens")
+    num_indices = T.dynamic("num_indices")
+    num_compress_rows = T.dynamic("num_compress_rows")
+    compress_rows_stride = T.dynamic("compress_rows_stride")
+    col_blocks = (head_dim + threads - 1) // threads
+
+    @_tilelang_jit(
+        tilelang,
+        f"dsv4_c4_prefill_page_reduce_cached_t{threads}_{compile_profile}",
+        pass_configs=_tilelang_musa_burst_reduce_pass_configs(
+            tilelang,
+            compile_profile=compile_profile,
+        ),
+    )
+    def compress_ratio4_prefill_page_reduce_cached_kernel(
+        kv_score_buffer: T.Tensor[(num_blocks, 4, head_dim * 4), T.float32],
+        kv_score_input: T.Tensor[(num_tokens, head_dim * 4), T.float32],
+        ape: T.Tensor[(8, head_dim), T.float32],
+        indices: T.Tensor[(num_indices,), T.int32],
+        extra_data: T.Tensor[(num_indices, 4), T.int32],
+        compress_rows: T.StridedTensor[(num_compress_rows, 4), (compress_rows_stride, 1), T.int32],
+        out: T.Tensor[(num_tokens, head_dim), T.float32],
+    ):
+        with T.Kernel(num_compress_rows, col_blocks, threads=threads) as (row_id, col_block):
+            col = col_block * threads + T.get_thread_binding()
+            if col < head_dim:
+                ragged_id = compress_rows[row_id, 0]
+                batch_id = compress_rows[row_id, 1]
+                position = compress_rows[row_id, 2]
+                window_len = compress_rows[row_id, 3]
+                if window_len >= 0:
+                    seq_len = position + 1
+                    load_first_page = extra_data[batch_id, 0]
+                    load_second_page = extra_data[batch_id, 1]
+                    load_first_page_i64 = T.Cast("int64", load_first_page)
+                    load_second_page_i64 = T.Cast("int64", load_second_page)
+                    max_logit = T.alloc_local((1,), dtype=T.float32)
+                    denom = T.alloc_local((1,), dtype=T.float32)
+                    acc = T.alloc_local((1,), dtype=T.float32)
+                    logit = T.alloc_local((1,), dtype=T.float32)
+                    weight = T.alloc_local((1,), dtype=T.float32)
+                    source_block = T.alloc_local((1,), dtype=T.int64)
+                    logits = T.alloc_local((8,), dtype=T.float32)
+                    values = T.alloc_local((8,), dtype=T.float32)
+                    max_logit[0] = -3.4028234663852886e38
+
+                    for slot in T.serial(0, 8):
+                        if seq_len == 4 and slot < 4:
+                            logits[slot] = -1.0e9 + ape[slot, col]
+                            values[slot] = 0.0
+                        else:
+                            if slot < window_len:
+                                source_block[0] = load_second_page_i64
+                                if window_len > 4 and slot < 4:
+                                    source_block[0] = load_first_page_i64
+                                if slot < 4:
+                                    logits[slot] = kv_score_buffer[source_block[0], slot % 4, head_dim * 2 + col] + ape[slot, col]
+                                    values[slot] = kv_score_buffer[source_block[0], slot % 4, col]
+                                else:
+                                    logits[slot] = kv_score_buffer[source_block[0], slot % 4, head_dim * 3 + col] + ape[slot, col]
+                                    values[slot] = kv_score_buffer[source_block[0], slot % 4, head_dim + col]
+                            else:
+                                input_row = ragged_id + slot - 7
+                                if slot < 4:
+                                    logits[slot] = kv_score_input[input_row, head_dim * 2 + col] + ape[slot, col]
+                                    values[slot] = kv_score_input[input_row, col]
+                                else:
+                                    logits[slot] = kv_score_input[input_row, head_dim * 3 + col] + ape[slot, col]
+                                    values[slot] = kv_score_input[input_row, head_dim + col]
+                        max_logit[0] = T.max(max_logit[0], logits[slot])
+
+                    denom[0] = 0.0
+                    acc[0] = 0.0
+                    for slot in T.serial(0, 8):
+                        weight[0] = T.exp(logits[slot] - max_logit[0])
+                        denom[0] += weight[0]
+                        acc[0] += values[slot] * weight[0]
+                    out[ragged_id, col] = acc[0] / denom[0]
+
+    return compress_ratio4_prefill_page_reduce_cached_kernel
+
+@lru_cache(maxsize=None)
 def _tilelang_compress_ratio4_prefill_flat_write_kernel(head_dim: int, threads: int = 128):
     import tilelang
     import tilelang.language as T
@@ -1548,6 +1639,7 @@ __all__ = [
     '_tilelang_compress_ratio4_prefill_page_write_kernel',
     '_tilelang_compress_ratio4_prefill_page_write_vec4_kernel',
     '_tilelang_compress_ratio4_prefill_page_reduce_kernel',
+    '_tilelang_compress_ratio4_prefill_page_reduce_cached_kernel',
     '_tilelang_compress_ratio4_prefill_flat_write_kernel',
     '_tilelang_compress_ratio4_prefill_flat_write_vec4_kernel',
     '_tilelang_compress_ratio4_prefill_flat_reduce_kernel',

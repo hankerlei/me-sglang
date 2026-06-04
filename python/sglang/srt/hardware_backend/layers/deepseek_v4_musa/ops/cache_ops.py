@@ -473,9 +473,12 @@ def _tilelang_pack_store_flashmla_cache_musa(
         and input_dtype in {"bfloat16", "float32"}
     )
     if use_prefill_subwarp16:
+        # Page64 is the dominant CP prefill shape and benefits from the DSA compile profile.
+        # Keep page2/page256 on the default profile until repeated runs prove otherwise.
+        prefill_compile_profile = "dsa_full" if page_size == 64 else "default"
         if _flashmla_trace_dispatch_enabled():
             _flashmla_trace_dispatch(
-                f"path=prefill_subwarp16_x{prefill_tokens_per_cta} "
+                f"path=prefill_subwarp16_x{prefill_tokens_per_cta} compile_profile={prefill_compile_profile} "
                 f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
             )
         prefill_kernel = _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
@@ -483,6 +486,7 @@ def _tilelang_pack_store_flashmla_cache_musa(
             cache.shape[1],
             page_size,
             tokens_per_cta=prefill_tokens_per_cta,
+            compile_profile=prefill_compile_profile,
             full_tiles=(input.shape[0] % prefill_tokens_per_cta == 0),
         )
         try:

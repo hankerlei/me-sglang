@@ -6,7 +6,7 @@ from typing import Literal, Optional, Union
 import torch
 import torch.nn.functional as F
 
-from ..kernels.compress_kernels import _tilelang_compress_forward_ratio128_decode_flat_kernel, _tilelang_compress_forward_ratio128_decode_flat_parallel_kernel, _tilelang_compress_forward_ratio128_decode_kernel, _tilelang_compress_forward_ratio128_decode_parallel_kernel, _tilelang_compress_forward_ratio4_decode_flat_kernel, _tilelang_compress_forward_ratio4_decode_kernel, _tilelang_compress_forward_ratio4_decode_page_kernel, _tilelang_compress_prefill_zero_kernel, _tilelang_compress_ratio128_prefill_reduce_kernel, _tilelang_compress_ratio128_prefill_reduce_parallel_kernel, _tilelang_compress_ratio128_prefill_write_kernel, _tilelang_compress_ratio128_prefill_write_vec4_kernel, _tilelang_compress_ratio4_prefill_flat_reduce_kernel, _tilelang_compress_ratio4_prefill_flat_write_kernel, _tilelang_compress_ratio4_prefill_flat_write_vec4_kernel, _tilelang_compress_ratio4_prefill_page_reduce_kernel, _tilelang_compress_ratio4_prefill_page_write_kernel, _tilelang_compress_ratio4_prefill_page_write_vec4_kernel, _tilelang_compress_ratio4_prefill_reduce_kernel, _tilelang_compress_ratio4_prefill_write_kernel, _tilelang_compress_ratio4_prefill_write_vec4_kernel
+from ..kernels.compress_kernels import _tilelang_compress_forward_ratio128_decode_flat_kernel, _tilelang_compress_forward_ratio128_decode_flat_parallel_kernel, _tilelang_compress_forward_ratio128_decode_kernel, _tilelang_compress_forward_ratio128_decode_parallel_kernel, _tilelang_compress_forward_ratio4_decode_flat_kernel, _tilelang_compress_forward_ratio4_decode_kernel, _tilelang_compress_forward_ratio4_decode_page_kernel, _tilelang_compress_prefill_zero_kernel, _tilelang_compress_ratio128_prefill_reduce_kernel, _tilelang_compress_ratio128_prefill_reduce_parallel_kernel, _tilelang_compress_ratio128_prefill_write_kernel, _tilelang_compress_ratio128_prefill_write_vec4_kernel, _tilelang_compress_ratio4_prefill_flat_reduce_kernel, _tilelang_compress_ratio4_prefill_flat_write_kernel, _tilelang_compress_ratio4_prefill_flat_write_vec4_kernel, _tilelang_compress_ratio4_prefill_page_reduce_kernel, _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel, _tilelang_compress_ratio4_prefill_page_write_kernel, _tilelang_compress_ratio4_prefill_page_write_vec4_kernel, _tilelang_compress_ratio4_prefill_reduce_kernel, _tilelang_compress_ratio4_prefill_write_kernel, _tilelang_compress_ratio4_prefill_write_vec4_kernel
 from .ops_common import _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor, _is_musa_tensor, _musa_graph_capture_enabled
 
 _MetadataPlan = Union[torch.Tensor, tuple[int, torch.Tensor], object]
@@ -571,7 +571,12 @@ def _try_tilelang_compress_forward_ratio4_prefill_musa(
             out.zero_()
         if paged:
             if compress_rows.shape[0] != 0:
-                _tilelang_compress_ratio4_prefill_page_reduce_kernel(head_dim, _compress_threads("C4_PREFILL_REDUCE"))(
+                reduce_kernel_factory = (
+                    _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel
+                    if compress_rows.shape[0] >= 1024
+                    else _tilelang_compress_ratio4_prefill_page_reduce_kernel
+                )
+                reduce_kernel_factory(head_dim, _compress_threads("C4_PREFILL_REDUCE"))(
                     kv_score_buffer_view,
                     kv_score_input,
                     ape,
