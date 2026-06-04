@@ -9,6 +9,7 @@ from ..kernels.cache_kernels import (
     _tilelang_pack_store_flashmla_cache_decode_x4_kernel,
     _tilelang_pack_store_indexer_cache_decode_x4_kernel,
     _tilelang_pack_store_indexer_cache_prefill_x8_kernel,
+    _tilelang_pack_store_flashmla_cache_prefill_tile_parallel_kernel,
     _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel,
     _tilelang_store_flashmla_cache_kernel,
 )
@@ -22,6 +23,7 @@ _FLASHMLA_DECODE_IMPLS = {
 }
 _FLASHMLA_PACK_IMPLS = {"auto"} | _FLASHMLA_DECODE_IMPLS
 _FLASHMLA_PREFILL_SUBWARP16_TOKENS_PER_CTA = 8
+_FLASHMLA_PREFILL_TILE_PARALLEL_TOKENS_PER_CTA = 8
 
 def _flashmla_auto_decode_max_tokens() -> int:
     return 128
@@ -473,22 +475,41 @@ def _tilelang_pack_store_flashmla_cache_musa(
         and input_dtype in {"bfloat16", "float32"}
     )
     if use_prefill_subwarp16:
-        # Page64 is the dominant CP prefill shape and benefits from the DSA compile profile.
-        # Keep page2/page256 on the default profile until repeated runs prove otherwise.
-        prefill_compile_profile = "dsa_full" if page_size == 64 else "default"
+        use_tile_parallel = input_dtype in {"bfloat16", "float32"}
+        prefill_compile_profile = "dsa_full"
         if _flashmla_trace_dispatch_enabled():
+            path = (
+                f"prefill_tile_parallel_x{_FLASHMLA_PREFILL_TILE_PARALLEL_TOKENS_PER_CTA}"
+                if use_tile_parallel
+                else f"prefill_subwarp16_x{prefill_tokens_per_cta}"
+            )
             _flashmla_trace_dispatch(
-                f"path=prefill_subwarp16_x{prefill_tokens_per_cta} compile_profile={prefill_compile_profile} "
+                f"path={path} compile_profile={prefill_compile_profile} "
                 f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
             )
-        prefill_kernel = _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
-            input_dtype,
-            cache.shape[1],
-            page_size,
-            tokens_per_cta=prefill_tokens_per_cta,
-            compile_profile=prefill_compile_profile,
-            full_tiles=(input.shape[0] % prefill_tokens_per_cta == 0),
-        )
+        if use_tile_parallel:
+            # The 128-bit RoPE store candidate is kept for direct experiments,
+            # but do not auto-dispatch it until it beats the scalar RoPE path
+            # on large prefill shapes.
+            rope_store_128 = False
+            prefill_kernel = _tilelang_pack_store_flashmla_cache_prefill_tile_parallel_kernel(
+                input_dtype,
+                cache.shape[1],
+                page_size,
+                tokens_per_cta=_FLASHMLA_PREFILL_TILE_PARALLEL_TOKENS_PER_CTA,
+                compile_profile=prefill_compile_profile,
+                full_tiles=(input.shape[0] % _FLASHMLA_PREFILL_TILE_PARALLEL_TOKENS_PER_CTA == 0),
+                rope_store_128=rope_store_128,
+            )
+        else:
+            prefill_kernel = _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
+                input_dtype,
+                cache.shape[1],
+                page_size,
+                tokens_per_cta=prefill_tokens_per_cta,
+                compile_profile=prefill_compile_profile,
+                full_tiles=(input.shape[0] % prefill_tokens_per_cta == 0),
+            )
         try:
             prefill_kernel(
                 input_storage,
@@ -498,7 +519,7 @@ def _tilelang_pack_store_flashmla_cache_musa(
                 int(input_base_offset),
                 int(input_row_stride),
             )
-            _flashmla_debug_sync("flashmla_prefill_subwarp16")
+            _flashmla_debug_sync("flashmla_prefill_tile_parallel" if use_tile_parallel else "flashmla_prefill_subwarp16")
             return True
         except Exception as exc:
             if _flashmla_trace_dispatch_enabled():
