@@ -41,8 +41,10 @@ from sglang.srt.layers.attention.dsv4.metadata_kernel import (
 from sglang.srt.layers.attention.dsv4.quant_k_cache import (
     quant_to_nope_fp8_rope_bf16_pack_triton,
 )
-from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
-    SparsePrefillChunkCache,
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillChunkCache
+from sglang.srt.layers.attention.nsa.utils import (
+    is_nsa_prefill_cp_round_robin_split,
+    nsa_cp_round_robin_split_q_seqs_cpu,
 )
 from sglang.srt.layers.dp_attention import (
     get_attention_cp_rank,
@@ -1000,42 +1002,42 @@ class DeepseekV4AttnBackend(
                 self.store_cache(layer_id, swa_k, forward_batch)
 
             q_heads = q.shape[2] if q.ndim == 4 else q.shape[1]
+            use_local_prefill_q_heads = (
+                envs.SGLANG_OPT_DSV4_FLASHMLA_LOCAL_PREFILL_Q.get()
+            )
             force_c4_kvcache = (
                 compress_ratio == 4
                 and envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL_C4_KVCACHE.get()
             )
             num_reqs = forward_batch.seq_lens.shape[0]
-            extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
-            multi_req_pack8_ok = (
-                num_reqs == 1
-                or (
-                    compress_ratio in (0, 128)
-                    and q_heads == 8
-                    and q.shape[0] % 8 == 0
-                    and extend_seq_lens_cpu is not None
-                    and all(int(x) % 8 == 0 for x in extend_seq_lens_cpu)
-                )
-            )
             use_sparse_prefill = (
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
                 and not force_c4_kvcache
                 and compress_ratio in (0, 4, 128)
-                and (
-                    compress_ratio in (0, 128)
-                    or num_reqs == 1
-                )
-                and multi_req_pack8_ok
+                and (compress_ratio in (0, 128) or num_reqs == 1)
                 and q.ndim in (3, 4)
                 and (
                     q_heads in (8, 16)
                     if compress_ratio in (0, 128)
                     else q_heads == 64
                 )
+                and (
+                    use_local_prefill_q_heads
+                    or compress_ratio == 4
+                    or q_heads == 64
+                )
                 and q.shape[-1] == self.head_dim_v
-                and q.shape[0] % 4 == 0
+                and (
+                    q.shape[0] % 4 == 0
+                    or (
+                        use_local_prefill_q_heads
+                        and compress_ratio in (0, 128)
+                        and q_heads in (8, 16)
+                    )
+                )
             )
-            # C0/C128 H8 pack uses explicit pack-level row masks, so multi-request
-            # prefill does not rely on MATE's single-contiguous-sequence shortcut.
+            # C0/C128 local H8/H16 can enter sparse prefill; C0 pads each
+            # request to token-pack alignment before mate's internal dispatch.
             if (
                 forward_batch.forward_mode.is_extend_without_speculative()
                 and use_sparse_prefill
@@ -1053,6 +1055,11 @@ class DeepseekV4AttnBackend(
                 )
 
             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
+            pad_prefill_q_heads = (
+                not use_local_prefill_q_heads
+                and compress_ratio in (0, 128)
+                and q_heads < 64
+            )
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
             if compress_ratio == 4:
@@ -1100,6 +1107,11 @@ class DeepseekV4AttnBackend(
 
             if q.ndim == 3:
                 q = q.unsqueeze(1)
+            if pad_prefill_q_heads:
+                q_input = q.new_zeros((q.shape[0], q.shape[1], 64, q.shape[3]))
+                q_input[:, :, :q_heads, :] = q
+            else:
+                q_input = q
             if swa_page_indices.ndim == 2:
                 swa_page_indices = swa_page_indices.unsqueeze(1)
             if extra_indices is not None and extra_indices.ndim == 2:
@@ -1120,7 +1132,7 @@ class DeepseekV4AttnBackend(
             import flash_mla
 
             o = flash_mla.flash_mla_with_kvcache(
-                q=q,
+                q=q_input,
                 k_cache=swa_k_cache,
                 head_dim_v=self.head_dim_v,
                 block_table=None,
@@ -1137,6 +1149,8 @@ class DeepseekV4AttnBackend(
             )[0]
 
             o = o.squeeze(1)
+            if pad_prefill_q_heads:
+                o = o[:, :q_heads, :]
             return o
 
         raise NotImplementedError("ragged attention")
@@ -1163,32 +1177,76 @@ class DeepseekV4AttnBackend(
         """
         import flash_mla
 
+        flash_mla_sparse_fwd = flash_mla.flash_mla_sparse_fwd
+
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
         cache = self.forward_metadata.sparse_prefill_cache
         if cache is None:
+            query_positions = None
+            extend_seq_lens = forward_batch.extend_seq_lens.to(torch.int32)
+            req_pool_indices = forward_batch.req_pool_indices.to(torch.int32)
+            seq_lens = forward_batch.seq_lens.to(torch.int32)
+            if (
+                forward_batch.attn_cp_metadata is not None
+                and is_nsa_prefill_cp_round_robin_split()
+            ):
+                local_lens_cpu, bs_idx_cpu = nsa_cp_round_robin_split_q_seqs_cpu(
+                    forward_batch.extend_seq_lens_cpu
+                )
+                assert sum(local_lens_cpu) == q_flat.shape[0], (
+                    f"CP sparse prefill local lengths {local_lens_cpu} do not match "
+                    f"q tokens {q_flat.shape[0]}"
+                )
+                assert len(local_lens_cpu) == len(bs_idx_cpu)
+                extend_seq_lens = torch.tensor(
+                    local_lens_cpu, dtype=torch.int32, device=q_flat.device
+                )
+                bs_idx = torch.tensor(bs_idx_cpu, dtype=torch.long, device=q_flat.device)
+                req_pool_indices = req_pool_indices[bs_idx]
+                seq_lens = seq_lens[bs_idx]
+                query_positions = core_attn_metadata.positions_casual.to(torch.int32)
+                assert query_positions.shape[0] == q_flat.shape[0], (
+                    f"CP sparse prefill positions {query_positions.shape[0]} do not "
+                    f"match q tokens {q_flat.shape[0]}"
+                )
+
             cache = SparsePrefillChunkCache.build(
-                seq_lens=forward_batch.seq_lens.to(torch.int32),
-                extend_seq_lens=forward_batch.extend_seq_lens.to(torch.int32),
-                req_pool_indices=forward_batch.req_pool_indices.to(torch.int32),
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+                req_pool_indices=req_pool_indices,
                 req_to_token=self.req_to_token,
                 full_to_swa=token_to_kv_pool.full_to_swa_index_mapping,
                 swa_window_size=SWA_WINDOW,
                 swa_page_size=token_to_kv_pool.swa_window_size,
                 num_qo_tokens=q_flat.shape[0],
-                extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
+                query_positions=query_positions,
+                c0_token_pack=8 if q_flat.shape[1] == 8 else None,
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
+        q_input = q_flat
+        output_indices = None
         compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = cache.c0_workspace
-            combined_indices = cache.c0_combined_indices
-            combined_lens = cache.c0_combined_lens
+            if cache.c0_pack_workspace is not None:
+                workspace = cache.c0_pack_workspace
+                combined_indices = cache.c0_pack_indices
+                combined_lens = cache.c0_pack_lens
+                if cache.c0_pack_real_output_indices is not None:
+                    output_indices = cache.c0_pack_real_output_indices
+                    q_input = q_flat.new_zeros(
+                        (workspace.shape[0], q_flat.shape[1], q_flat.shape[2])
+                    )
+                    q_input[output_indices] = q_flat
+            else:
+                workspace = cache.c0_workspace
+                combined_indices = cache.c0_combined_indices
+                combined_lens = cache.c0_combined_lens
             swa_slice = workspace
             n_compressed = 0
         else:
@@ -1229,54 +1287,16 @@ class DeepseekV4AttnBackend(
             )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.swa_token_ids,
+            cache.c0_pack_swa_token_ids
+            if compress_ratio == 0 and cache.c0_pack_swa_token_ids is not None
+            else cache.swa_token_ids,
             page_size=cache.swa_page_size,
             out=swa_slice,
         )
         kv = workspace
 
-        flash_mla_sparse_fwd_pack8 = getattr(
-            flash_mla, "flash_mla_sparse_fwd_pack8", None
-        )
-        if (
-            flash_mla_sparse_fwd_pack8 is not None
-            and compress_ratio in (0, 128)
-            and q_flat.ndim == 3
-            and q_flat.shape[1] == 8
-            and q_flat.shape[0] % 8 == 0
-            and q_flat.is_contiguous()
-            and kv.is_contiguous()
-        ):
-            if compress_ratio == 0:
-                pack_indices = cache.c0_pack8_indices
-                pack_lens = cache.c0_pack8_lens
-                pack_row_masks = cache.c0_pack8_row_masks
-            else:
-                pack_indices = cache.c128_pack8_indices
-                pack_lens = cache.c128_pack8_lens
-                pack_row_masks = cache.c128_pack8_row_masks
-            if (
-                pack_indices is not None
-                and pack_lens is not None
-                and pack_row_masks is not None
-            ):
-                o, _, _ = flash_mla_sparse_fwd_pack8(
-                    q=q_flat,
-                    kv=kv,
-                    indices=pack_indices,
-                    sm_scale=self.softmax_scale,
-                    d_v=self.head_dim_v,
-                    attn_sink=attn_sink,
-                    topk_length=pack_lens,
-                    row_masks=pack_row_masks,
-                    causal_window=0,
-                    compressed_kv_len=0,
-                    compress_ratio=1,
-                )
-                return o
-
-        o, _, _ = flash_mla.flash_mla_sparse_fwd(
-            q=q_flat,
+        o, _, _ = flash_mla_sparse_fwd(
+            q=q_input,
             kv=kv,
             indices=combined_indices.unsqueeze(1),
             sm_scale=self.softmax_scale,
@@ -1284,6 +1304,8 @@ class DeepseekV4AttnBackend(
             attn_sink=attn_sink,
             topk_length=combined_lens,
         )
+        if output_indices is not None:
+            o = o.index_select(0, output_indices)
         return o
 
     def expand_prefill_casually(

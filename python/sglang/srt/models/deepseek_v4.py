@@ -592,6 +592,7 @@ class MQALayer(nn.Module):
 
         use_seq_pack_prefill_q = (
             envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+            and envs.SGLANG_OPT_DSV4_FLASHMLA_LOCAL_PREFILL_Q.get()
             and self.tp_size > 1
             and self.compress_ratio in (0, 128)
             and forward_batch.forward_mode.is_prefill()
