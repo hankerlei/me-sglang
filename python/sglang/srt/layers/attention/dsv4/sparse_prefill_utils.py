@@ -53,6 +53,218 @@ def combined_topk_width(topk: int, window_size: int) -> int:
     return ceil_align(topk + window_size, SPARSE_PREFILL_TOPK_ALIGNMENT)
 
 
+def pack_row_level_indices_for_pack8(
+    row_indices: torch.Tensor,
+    row_lens: torch.Tensor,
+    pack_s: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack row-level sparse indices into pack-level candidates + row masks.
+
+    ``flash_mla_sparse_fwd_pack8`` computes eight query rows as one BM64 tile.
+    For multi-request or workspace-rebased layouts, KV indices no longer match
+    a single global causal position.  The packed row mask therefore carries the
+    exact per-row validity and must be used by the kernel as the source of
+    truth.
+    """
+    assert row_indices.dtype == torch.int32
+    assert row_lens.dtype == torch.int32
+    assert row_indices.ndim == 3 and row_indices.shape[1] == 1
+    assert row_lens.ndim == 1 and row_lens.shape[0] == row_indices.shape[0]
+    assert row_indices.shape[0] % pack_s == 0
+
+    num_rows, _, row_topk = row_indices.shape
+    num_packs = num_rows // pack_s
+    device = row_indices.device
+    offsets = torch.arange(row_topk, dtype=torch.int32, device=device)
+
+    pack_values = []
+    pack_masks = []
+    max_len = 0
+    for pack_idx in range(num_packs):
+        start = pack_idx * pack_s
+        vals = row_indices[start : start + pack_s, 0, :]
+        valid = (offsets[None, :] < row_lens[start : start + pack_s, None]) & (
+            vals >= 0
+        )
+        flat = vals[valid]
+        if flat.numel() == 0:
+            uniq = torch.empty((0,), dtype=torch.int32, device=device)
+            masks = torch.empty((0,), dtype=torch.int32, device=device)
+        else:
+            uniq = torch.unique(flat, sorted=True)
+            row_has = ((vals[:, None, :] == uniq[None, :, None]) & valid[:, None, :]).any(
+                dim=2
+            )
+            masks = torch.zeros((uniq.shape[0],), dtype=torch.int32, device=device)
+            for row_idx in range(pack_s):
+                masks = masks + row_has[row_idx].to(torch.int32) * (1 << row_idx)
+        pack_values.append(uniq)
+        pack_masks.append(masks)
+        max_len = max(max_len, int(uniq.numel()))
+
+    packed_topk = max(64, ceil_align(max_len, 64))
+    packed_indices = torch.full(
+        (num_packs, 1, packed_topk), -1, dtype=torch.int32, device=device
+    )
+    packed_row_masks = torch.zeros(
+        (num_packs, 1, packed_topk), dtype=torch.int32, device=device
+    )
+    packed_lens = torch.empty((num_packs,), dtype=torch.int32, device=device)
+    for pack_idx, (uniq, masks) in enumerate(zip(pack_values, pack_masks)):
+        n = uniq.shape[0]
+        if n > 0:
+            packed_indices[pack_idx, 0, :n] = uniq
+            packed_row_masks[pack_idx, 0, :n] = masks
+        packed_lens[pack_idx] = n
+    return packed_indices.contiguous(), packed_lens.contiguous(), packed_row_masks.contiguous()
+
+
+def pack_structured_dsv4_indices_for_pack8(
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    compressed_base: torch.Tensor,
+    swa_base: torch.Tensor,
+    window_size: int,
+    compress_ratio: int,
+    topk: int,
+    num_tokens: int,
+    max_pack_per_req: Optional[int],
+    pack_s: int = 8,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Fast path for DSV4 C0/C128 pack8 metadata.
+
+    This avoids the generic Python ``unique`` loop by using the DSV4 sparse
+    layout directly: each row is ``compressed prefix + contiguous SWA range``.
+    Query lengths must be pack-aligned so a pack never crosses request
+    boundaries; otherwise callers should use the generic reference packer.
+    """
+    assert pack_s == 8
+    if max_pack_per_req is None:
+        return None
+    if num_tokens % pack_s != 0:
+        return None
+
+    num_packs = num_tokens // pack_s
+    packed_topk = max(64, ceil_align(topk + window_size + (pack_s - 1), 64))
+    device = seq_lens.device
+    packed_indices = torch.empty(
+        (num_packs, 1, packed_topk), dtype=torch.int32, device=device
+    )
+    packed_row_masks = torch.empty(
+        (num_packs, 1, packed_topk), dtype=torch.int32, device=device
+    )
+    packed_lens = torch.empty((num_packs,), dtype=torch.int32, device=device)
+    if num_packs == 0:
+        return packed_indices, packed_lens, packed_row_masks
+
+    BLOCK = triton.next_power_of_2(packed_topk)
+    _pack_structured_dsv4_indices_for_pack8_kernel[
+        (seq_lens.shape[0], max_pack_per_req)
+    ](
+        packed_indices,
+        packed_indices.stride(0),
+        packed_lens,
+        packed_row_masks,
+        packed_row_masks.stride(0),
+        query_start_loc,
+        seq_lens,
+        gather_lens,
+        compressed_base,
+        swa_base,
+        TOP_K=topk,
+        COMPRESS_RATIO=compress_ratio,
+        WINDOW_SIZE=window_size,
+        PACKED_TOPK=packed_topk,
+        BLOCK=BLOCK,
+    )
+    return packed_indices.contiguous(), packed_lens.contiguous(), packed_row_masks.contiguous()
+
+
+@triton.jit
+def _pack_structured_dsv4_indices_for_pack8_kernel(
+    packed_indices_ptr,
+    packed_indices_stride,
+    packed_lens_ptr,
+    packed_row_masks_ptr,
+    packed_row_masks_stride,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    gather_lens_ptr,
+    compressed_base_ptr,
+    swa_base_ptr,
+    TOP_K: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    WINDOW_SIZE: tl.constexpr,
+    PACKED_TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    local_pack_idx = tl.program_id(1)
+
+    base = tl.load(query_start_loc_ptr)
+    query_start = tl.load(query_start_loc_ptr + req_idx) - base
+    query_end = tl.load(query_start_loc_ptr + req_idx + 1) - base
+    query_len = query_end - query_start
+    pack_row_start = local_pack_idx * 8
+    if pack_row_start >= query_len:
+        return
+
+    pack_idx = (query_start + pack_row_start) // 8
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+    gather_len = tl.load(gather_lens_ptr + req_idx)
+    compressed_base = tl.load(compressed_base_ptr + req_idx)
+    swa_base = tl.load(swa_base_ptr + req_idx)
+    start_pos = seq_len - query_len
+    gather_start = seq_len - gather_len
+    row0_pos = start_pos + pack_row_start
+    row7_pos = row0_pos + 7
+
+    c_len = tl.minimum((row7_pos + 1) // COMPRESS_RATIO, TOP_K)
+    swa_start = tl.maximum(row0_pos - WINDOW_SIZE + 1, 0)
+    swa_end = row7_pos
+    swa_len = tl.maximum(swa_end - swa_start + 1, 0)
+    packed_len = c_len + swa_len
+
+    offs = tl.arange(0, BLOCK)
+    valid_col = offs < PACKED_TOPK
+    values = tl.full((BLOCK,), -1, tl.int32)
+    masks = tl.full((BLOCK,), 0, tl.int32)
+
+    is_compressed = offs < c_len
+    values = tl.where(is_compressed, compressed_base + offs, values)
+    for row_j in tl.static_range(0, 8):
+        row_pos = row0_pos + row_j
+        row_c_len = tl.minimum((row_pos + 1) // COMPRESS_RATIO, TOP_K)
+        row_has = is_compressed & (offs < row_c_len)
+        masks += tl.where(row_has, 1 << row_j, 0)
+
+    swa_offs = offs - c_len
+    is_swa = (offs >= c_len) & (offs < packed_len)
+    logical_pos = swa_start + swa_offs
+    values = tl.where(is_swa, swa_base + logical_pos - gather_start, values)
+    for row_j in tl.static_range(0, 8):
+        row_pos = row0_pos + row_j
+        row_has = (
+            is_swa
+            & (logical_pos <= row_pos)
+            & (logical_pos > row_pos - WINDOW_SIZE)
+        )
+        masks += tl.where(row_has, 1 << row_j, 0)
+
+    tl.store(
+        packed_indices_ptr + pack_idx * packed_indices_stride + offs,
+        values,
+        mask=valid_col,
+    )
+    tl.store(
+        packed_row_masks_ptr + pack_idx * packed_row_masks_stride + offs,
+        masks,
+        mask=valid_col,
+    )
+    tl.store(packed_lens_ptr + pack_idx, packed_len)
+
+
 def _rebuild_topk_from_page_indices(
     c4_sparse_page_indices: torch.Tensor,
     c4_flat_token_ids: torch.Tensor,
@@ -399,10 +611,14 @@ class SparsePrefillChunkCache:
     swa_first_pos: torch.Tensor  # (num_reqs,) int32
     swa_gather_lens: torch.Tensor  # (num_reqs,) int32
     swa_offsets: torch.Tensor  # (num_reqs+1,) int32
+    pack8_max_pack_per_req: Optional[int] = None
 
     # c0 pre-computed combine output (entire input set is chunk-invariant).
     c0_combined_indices: torch.Tensor = field(default=None)
     c0_combined_lens: torch.Tensor = field(default=None)
+    c0_pack8_indices: Optional[torch.Tensor] = None
+    c0_pack8_lens: Optional[torch.Tensor] = None
+    c0_pack8_row_masks: Optional[torch.Tensor] = None
     # Preallocated workspace reused across layers — avoids per-layer
     # ``torch.cat`` and bf16 allocations. Shape (total_swa, 1, 512) bf16 for
     # c0, (total_compressed + total_swa, 1, 512) for c4/c128. Dequant kernels
@@ -413,6 +629,9 @@ class SparsePrefillChunkCache:
     c128_flat_token_ids: Optional[torch.Tensor] = None  # (num_reqs * c128_max,) int32
     c128_combined_indices: Optional[torch.Tensor] = None
     c128_combined_lens: Optional[torch.Tensor] = None
+    c128_pack8_indices: Optional[torch.Tensor] = None
+    c128_pack8_lens: Optional[torch.Tensor] = None
+    c128_pack8_row_masks: Optional[torch.Tensor] = None
     c128_workspace: Optional[torch.Tensor] = None
 
     # c4: positional layout of the c4 cache (combine output is per-layer).
@@ -437,12 +656,21 @@ class SparsePrefillChunkCache:
         swa_window_size: int,
         swa_page_size: int,
         num_qo_tokens: int,
+        extend_seq_lens_cpu: Optional[list[int]] = None,
     ) -> "SparsePrefillChunkCache":
         device = seq_lens.device
         num_reqs = seq_lens.shape[0]
 
         query_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
         query_start_loc[1:] = torch.cumsum(extend_seq_lens, dim=0).to(torch.int32)
+        pack8_max_pack_per_req = None
+        if num_qo_tokens % 8 == 0:
+            if extend_seq_lens_cpu is not None:
+                lens = [int(x) for x in extend_seq_lens_cpu]
+                if all(x % 8 == 0 for x in lens):
+                    pack8_max_pack_per_req = max((x // 8 for x in lens), default=0)
+            elif num_reqs == 1:
+                pack8_max_pack_per_req = num_qo_tokens // 8
 
         swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
             build_swa_token_ids(
@@ -462,6 +690,7 @@ class SparsePrefillChunkCache:
             swa_page_size=swa_page_size,
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
+            pack8_max_pack_per_req=pack8_max_pack_per_req,
             swa_token_ids=swa_token_ids,
             swa_first_pos=swa_first_pos,
             swa_gather_lens=swa_gather_lens,
@@ -489,6 +718,29 @@ class SparsePrefillChunkCache:
             dtype=torch.bfloat16,
             device=device,
         )
+        if num_qo_tokens % 8 == 0:
+            packed = pack_structured_dsv4_indices_for_pack8(
+                query_start_loc=query_start_loc,
+                seq_lens=seq_lens,
+                gather_lens=swa_gather_lens,
+                compressed_base=zero_compressed_base,
+                swa_base=c0_swa_base,
+                window_size=swa_window_size,
+                compress_ratio=1,
+                topk=0,
+                num_tokens=num_qo_tokens,
+                max_pack_per_req=cache.pack8_max_pack_per_req,
+            )
+            if packed is None:
+                packed = pack_row_level_indices_for_pack8(
+                    cache.c0_combined_indices.unsqueeze(1),
+                    cache.c0_combined_lens,
+                )
+            (
+                cache.c0_pack8_indices,
+                cache.c0_pack8_lens,
+                cache.c0_pack8_row_masks,
+            ) = packed
         return cache
 
     def ensure_c128(self, c128_page_indices: torch.Tensor) -> None:
@@ -541,6 +793,29 @@ class SparsePrefillChunkCache:
         self.c128_flat_token_ids = flat_c128_ids
         self.c128_combined_indices = combined_indices
         self.c128_combined_lens = combined_lens
+        if self.num_qo_tokens % 8 == 0:
+            packed = pack_structured_dsv4_indices_for_pack8(
+                query_start_loc=self.query_start_loc,
+                seq_lens=self.seq_lens,
+                gather_lens=self.swa_gather_lens,
+                compressed_base=compressed_base,
+                swa_base=swa_base,
+                window_size=self.swa_window_size,
+                compress_ratio=128,
+                topk=c128_max,
+                num_tokens=self.num_qo_tokens,
+                max_pack_per_req=self.pack8_max_pack_per_req,
+            )
+            if packed is None:
+                packed = pack_row_level_indices_for_pack8(
+                    self.c128_combined_indices.unsqueeze(1),
+                    self.c128_combined_lens,
+                )
+            (
+                self.c128_pack8_indices,
+                self.c128_pack8_lens,
+                self.c128_pack8_row_masks,
+            ) = packed
         self.c128_workspace = torch.empty(
             (total_compressed + self.swa_token_ids.shape[0], 1, WORKSPACE_DIM),
             dtype=torch.bfloat16,

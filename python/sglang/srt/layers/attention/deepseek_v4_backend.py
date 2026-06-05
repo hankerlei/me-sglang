@@ -41,7 +41,9 @@ from sglang.srt.layers.attention.dsv4.metadata_kernel import (
 from sglang.srt.layers.attention.dsv4.quant_k_cache import (
     quant_to_nope_fp8_rope_bf16_pack_triton,
 )
-from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillChunkCache
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+    SparsePrefillChunkCache,
+)
 from sglang.srt.layers.dp_attention import (
     get_attention_cp_rank,
     get_attention_cp_size,
@@ -1002,10 +1004,27 @@ class DeepseekV4AttnBackend(
                 compress_ratio == 4
                 and envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL_C4_KVCACHE.get()
             )
+            num_reqs = forward_batch.seq_lens.shape[0]
+            extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            multi_req_pack8_ok = (
+                num_reqs == 1
+                or (
+                    compress_ratio in (0, 128)
+                    and q_heads == 8
+                    and q.shape[0] % 8 == 0
+                    and extend_seq_lens_cpu is not None
+                    and all(int(x) % 8 == 0 for x in extend_seq_lens_cpu)
+                )
+            )
             use_sparse_prefill = (
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
                 and not force_c4_kvcache
                 and compress_ratio in (0, 4, 128)
+                and (
+                    compress_ratio in (0, 128)
+                    or num_reqs == 1
+                )
+                and multi_req_pack8_ok
                 and q.ndim in (3, 4)
                 and (
                     q_heads in (8, 16)
@@ -1015,9 +1034,8 @@ class DeepseekV4AttnBackend(
                 and q.shape[-1] == self.head_dim_v
                 and q.shape[0] % 4 == 0
             )
-            # C0/C128 use local H8/H16 seq-pack. C4 keeps the historical H64
-            # padded q because the sparse fallback path does not yet support
-            # local-head C4 inputs.
+            # C0/C128 H8 pack uses explicit pack-level row masks, so multi-request
+            # prefill does not rely on MATE's single-contiguous-sequence shortcut.
             if (
                 forward_batch.forward_mode.is_extend_without_speculative()
                 and use_sparse_prefill
@@ -1145,8 +1163,6 @@ class DeepseekV4AttnBackend(
         """
         import flash_mla
 
-        flash_mla_sparse_fwd = flash_mla.flash_mla_sparse_fwd
-
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
@@ -1161,6 +1177,7 @@ class DeepseekV4AttnBackend(
                 swa_window_size=SWA_WINDOW,
                 swa_page_size=token_to_kv_pool.swa_window_size,
                 num_qo_tokens=q_flat.shape[0],
+                extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
@@ -1218,7 +1235,47 @@ class DeepseekV4AttnBackend(
         )
         kv = workspace
 
-        o, _, _ = flash_mla_sparse_fwd(
+        flash_mla_sparse_fwd_pack8 = getattr(
+            flash_mla, "flash_mla_sparse_fwd_pack8", None
+        )
+        if (
+            flash_mla_sparse_fwd_pack8 is not None
+            and compress_ratio in (0, 128)
+            and q_flat.ndim == 3
+            and q_flat.shape[1] == 8
+            and q_flat.shape[0] % 8 == 0
+            and q_flat.is_contiguous()
+            and kv.is_contiguous()
+        ):
+            if compress_ratio == 0:
+                pack_indices = cache.c0_pack8_indices
+                pack_lens = cache.c0_pack8_lens
+                pack_row_masks = cache.c0_pack8_row_masks
+            else:
+                pack_indices = cache.c128_pack8_indices
+                pack_lens = cache.c128_pack8_lens
+                pack_row_masks = cache.c128_pack8_row_masks
+            if (
+                pack_indices is not None
+                and pack_lens is not None
+                and pack_row_masks is not None
+            ):
+                o, _, _ = flash_mla_sparse_fwd_pack8(
+                    q=q_flat,
+                    kv=kv,
+                    indices=pack_indices,
+                    sm_scale=self.softmax_scale,
+                    d_v=self.head_dim_v,
+                    attn_sink=attn_sink,
+                    topk_length=pack_lens,
+                    row_masks=pack_row_masks,
+                    causal_window=0,
+                    compressed_kv_len=0,
+                    compress_ratio=1,
+                )
+                return o
+
+        o, _, _ = flash_mla.flash_mla_sparse_fwd(
             q=q_flat,
             kv=kv,
             indices=combined_indices.unsqueeze(1),
