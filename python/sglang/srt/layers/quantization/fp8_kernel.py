@@ -138,6 +138,155 @@ def _tilekernels_fp8_quant_min_rows(hidden: int) -> int:
     return 512
 
 
+@lru_cache(maxsize=None)
+def _tilelang_musa_per_token_group_quant_fp8_kernel(
+    input_dtype: str,
+    groups_per_cta: int,
+):
+    import tilelang
+    import tilelang.language as T
+
+    from sglang.srt.hardware_backend.layers.deepseek_v4_musa.kernels.kernel_common import (
+        _tilelang_jit,
+        _tilelang_musa_aggressive_pass_configs,
+    )
+
+    group_size = 128
+    values_per_lane = 8
+    groups_per_warp = 2
+    warps_per_cta = (groups_per_cta + groups_per_warp - 1) // groups_per_warp
+    threads = warps_per_cta * 32
+    total_elements = T.dynamic("total_elements")
+    total_groups = T.dynamic("total_groups")
+    prelude = r"""
+#include <tl_templates/musa/common.h>
+#include <tl_templates/musa/cvt.h>
+#include <tl_templates/musa/musa_fp8.h>
+__device__ __forceinline__ uint32_t tl_sglang_pack_fp8x4_e4m3_u32(float x0, float x1, float x2, float x3) {
+  fp8_e4_4_t packed = tl::cvt_float_to_fp8e4m3_x4(make_float4(x0, x1, x2, x3));
+  return *reinterpret_cast<uint32_t*>(&packed);
+}
+"""
+
+    def abs_f32(value):
+        return T.if_then_else(value < 0.0, -value, value)
+
+    @_tilelang_jit(
+        tilelang,
+        f"sglang_musa_per_token_group_quant_fp8_{input_dtype}_g{groups_per_cta}",
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile="ls",
+        ),
+    )
+    def per_token_group_quant_fp8_kernel(
+        x: T.Tensor[(total_elements,), input_dtype],
+        x_q_u8: T.Tensor[(total_elements,), T.uint8],
+        x_s: T.Tensor[(total_groups,), T.float32],
+        eps: T.float32,
+    ):
+        with T.Kernel(T.ceildiv(total_groups, groups_per_cta), threads=threads, prelude=prelude) as block_id:
+            tx = T.get_thread_binding()
+            warp = tx // 32
+            lane = tx - warp * 32
+            half_warp = lane // 16
+            sublane = lane - half_warp * 16
+            group_id = block_id * groups_per_cta + warp * groups_per_warp + half_warp
+            elem_base = group_id * group_size + sublane * values_per_lane
+            valid_group = group_id < total_groups
+
+            vals = T.alloc_local((values_per_lane,), dtype=T.float32)
+            local_amax = T.alloc_local((1,), dtype=T.float32)
+            local_amax[0] = 0.0
+
+            if valid_group:
+                for vec in T.vectorized(values_per_lane):
+                    vals[vec] = T.Cast("float32", x[T.Cast("int64", elem_base + vec)])
+                    local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
+
+                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 8))
+                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 4))
+                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 2))
+                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 1))
+                scale = T.max(local_amax[0], eps) / 448.0
+                inv_scale = 1.0 / scale
+                packed0 = T.call_extern(
+                    "uint32",
+                    "tl_sglang_pack_fp8x4_e4m3_u32",
+                    T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                )
+                packed1 = T.call_extern(
+                    "uint32",
+                    "tl_sglang_pack_fp8x4_e4m3_u32",
+                    T.clamp(vals[4] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[5] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[6] * inv_scale, -448.0, 448.0),
+                    T.clamp(vals[7] * inv_scale, -448.0, 448.0),
+                )
+                T.stg32(x_q_u8[T.Cast("int64", elem_base)], packed0)
+                T.stg32(x_q_u8[T.Cast("int64", elem_base + 4)], packed1)
+                if sublane == 0:
+                    x_s[group_id] = scale
+
+    return per_token_group_quant_fp8_kernel
+
+
+def _try_tilelang_musa_per_token_group_quant_fp8(
+    x: torch.Tensor,
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    group_size: int,
+    eps: float,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+) -> bool:
+    if (
+        x.device.type != "musa"
+        or os.environ.get("SGLANG_DISABLE_DSV4_MUSA_PREFILL_FP8_QUANT") == "1"
+        or group_size != 128
+        or column_major_scales
+        or scale_tma_aligned
+        or scale_ue8m0
+        or x_s.dtype != torch.float32
+        or x_q.dtype != fp8_dtype
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or not x.is_contiguous()
+        or not x_q.is_contiguous()
+        or not x_s.is_contiguous()
+    ):
+        return False
+
+    total_groups = x.numel() // group_size
+    if total_groups < _MUSA_PREFILL_FP8_QUANT_MIN_GROUPS:
+        return False
+
+    input_dtype = {
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+        torch.float32: "float32",
+    }[x.dtype]
+    groups_per_cta = 8
+    try:
+        kernel = _tilelang_musa_per_token_group_quant_fp8_kernel(
+            input_dtype,
+            groups_per_cta,
+        )
+        kernel(
+            x.view(-1),
+            x_q.view(torch.uint8).view(-1),
+            x_s.view(-1),
+            float(eps),
+        )
+    except Exception:
+        return False
+    return True
+
+
 def _try_tilekernels_per_token_cast_musa(
     x: torch.Tensor,
     group_size: int,
@@ -147,6 +296,11 @@ def _try_tilekernels_per_token_cast_musa(
     fuse_silu_and_mul: bool,
     masked_m: Optional[torch.Tensor],
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    # The generic TileKernels cast path is slower than Triton on large CP prefill
+    # shapes. Keep decode/small-M behavior unchanged, but do not let a large
+    # prefill miss fall through to that generic path.
+    if x.numel() // group_size >= _MUSA_PREFILL_FP8_QUANT_MIN_GROUPS:
+        return None
     if not (_is_musa and envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.get()):
         return None
     if x.dim() == 2 and x.shape[0] < _tilekernels_fp8_quant_min_rows(x.shape[-1]):
@@ -429,6 +583,18 @@ def _per_token_group_quant_8bit_raw(
 
     M = x.numel() // group_size
     N = group_size
+
+    if _try_tilelang_musa_per_token_group_quant_fp8(
+        x=x,
+        x_q=x_q,
+        x_s=x_s,
+        group_size=group_size,
+        eps=eps,
+        column_major_scales=column_major_scales,
+        scale_tma_aligned=scale_tma_aligned,
+        scale_ue8m0=scale_ue8m0,
+    ):
+        return x_q, x_s
 
     if _try_musa_prefill_per_token_group_quant_8bit(
         x=x,

@@ -14,6 +14,7 @@ def _tilelang_pack_store_flashmla_cache_nv_block_kernel(
     page_size: int,
     input_base_offset: int,
     input_row_stride: int,
+    compile_profile: str = "dsa_full",
 ):
     import tilelang
     import tilelang.language as T
@@ -53,7 +54,11 @@ def _tilelang_pack_store_flashmla_cache_nv_block_kernel(
     @_tilelang_jit(
         tilelang,
         "dsv4_flashmla_cache_pack_store_nv_block_bf16",
-        pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile=compile_profile,
+        ),
     )
     def pack_store_flashmla_cache_nv_block_kernel(
         input_storage: T.Tensor[(num_input_elements,), T.bfloat16],
@@ -203,75 +208,77 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
             lane = tx % 32
             warp = tx // 32
             loc = indices[token_id]
-            page_idx, token_offset = page_index_and_offset(loc)
+            loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+            if loc_valid:
+                page_idx, token_offset = page_index_and_offset(loc)
 
-            if warp < scale_dim:
-                vals = T.alloc_local((vector_elems,), dtype=T.bfloat16)
-                fvals = T.alloc_local((vector_elems,), dtype=T.float32)
-                local_amax = T.alloc_local((1,), dtype=T.float32)
-                tile_amax = T.alloc_local((1,), dtype=T.float32)
-                elem_base = warp * tile_dim + lane * vector_elems
-                input_base = input_base_offset + token_id * input_row_stride + elem_base
-                if not use_i32_addresses:
-                    input_base_i64 = (
-                        T.Cast("int64", input_base_offset)
-                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
-                        + T.Cast("int64", elem_base)
-                    )
-                local_amax[0] = 0.0
-                if lane < 16:
-                    for vec in T.vectorized(vector_elems):
+                if warp < scale_dim:
+                    vals = T.alloc_local((vector_elems,), dtype=T.bfloat16)
+                    fvals = T.alloc_local((vector_elems,), dtype=T.float32)
+                    local_amax = T.alloc_local((1,), dtype=T.float32)
+                    tile_amax = T.alloc_local((1,), dtype=T.float32)
+                    elem_base = warp * tile_dim + lane * vector_elems
+                    input_base = input_base_offset + token_id * input_row_stride + elem_base
+                    if not use_i32_addresses:
+                        input_base_i64 = (
+                            T.Cast("int64", input_base_offset)
+                            + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
+                            + T.Cast("int64", elem_base)
+                        )
+                    local_amax[0] = 0.0
+                    if lane < 16:
+                        for vec in T.vectorized(vector_elems):
+                            if use_i32_addresses:
+                                vals[vec] = input_storage[input_base + vec]
+                            else:
+                                vals[vec] = input_storage[input_base_i64 + T.Cast("int64", vec)]
+                            fvals[vec] = T.Cast("float32", vals[vec])
+                            local_amax[0] = T.max(local_amax[0], abs_f32(fvals[vec]))
+                    tile_amax[0] = T.warp_reduce_max(local_amax[0])
+                    exp_scale = pow2_exp_scale(tile_amax[0] / 448.0)
+                    scale_byte = T.Cast("uint8", exp_scale + 127)
+                    inv_scale = T.reinterpret("float32", (127 - exp_scale) << 23)
+                    if lane == 0:
+                        scale_offset = page_size * token_stride_bytes + token_offset * (scale_dim + 1) + warp
                         if use_i32_addresses:
-                            vals[vec] = input_storage[input_base + vec]
+                            cache_u8[page_idx, scale_offset] = scale_byte
                         else:
-                            vals[vec] = input_storage[input_base_i64 + T.Cast("int64", vec)]
-                        fvals[vec] = T.Cast("float32", vals[vec])
-                        local_amax[0] = T.max(local_amax[0], abs_f32(fvals[vec]))
-                tile_amax[0] = T.warp_reduce_max(local_amax[0])
-                exp_scale = pow2_exp_scale(tile_amax[0] / 448.0)
-                scale_byte = T.Cast("uint8", exp_scale + 127)
-                inv_scale = T.reinterpret("float32", (127 - exp_scale) << 23)
-                if lane == 0:
-                    scale_offset = page_size * token_stride_bytes + token_offset * (scale_dim + 1) + warp
-                    if use_i32_addresses:
-                        cache_u8[page_idx, scale_offset] = scale_byte
-                    else:
-                        cache_u8[T.Cast("int64", page_idx), T.Cast("int64", scale_offset)] = scale_byte
-                if lane < 16:
-                    tile_offset = token_offset * token_stride_bytes + elem_base
-                    packed = T.call_extern(
-                        "uint32",
-                        "tl_dsv4_pack_fp8x4_e4m3_u32",
-                        T.clamp(fvals[0] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[1] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[2] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[3] * inv_scale, -448.0, 448.0),
-                    )
-                    if use_i32_addresses:
-                        T.stg32(cache_u8[page_idx, tile_offset], packed)
-                    else:
-                        T.stg32(cache_u8[T.Cast("int64", page_idx), T.Cast("int64", tile_offset)], packed)
-            else:
-                elem = lane * rope_pack_elems
-                rope_input = input_base_offset + token_id * input_row_stride + nope_dim + elem
-                if use_i32_addresses:
-                    lo = T.reinterpret("uint16", input_storage[rope_input])
-                    hi = T.reinterpret("uint16", input_storage[rope_input + 1])
+                            cache_u8[T.Cast("int64", page_idx), T.Cast("int64", scale_offset)] = scale_byte
+                    if lane < 16:
+                        tile_offset = token_offset * token_stride_bytes + elem_base
+                        packed = T.call_extern(
+                            "uint32",
+                            "tl_dsv4_pack_fp8x4_e4m3_u32",
+                            T.clamp(fvals[0] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[1] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[2] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[3] * inv_scale, -448.0, 448.0),
+                        )
+                        if use_i32_addresses:
+                            T.stg32(cache_u8[page_idx, tile_offset], packed)
+                        else:
+                            T.stg32(cache_u8[T.Cast("int64", page_idx), T.Cast("int64", tile_offset)], packed)
                 else:
-                    rope_input_i64 = (
-                        T.Cast("int64", input_base_offset)
-                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
-                        + T.Cast("int64", nope_dim + elem)
-                    )
-                    lo = T.reinterpret("uint16", input_storage[rope_input_i64])
-                    hi = T.reinterpret("uint16", input_storage[rope_input_i64 + T.Cast("int64", 1)])
-                rope_offset_u32 = (token_offset * token_stride_bytes + nope_dim) // (2 * rope_pack_elems) + lane
-                if use_i32_addresses:
-                    cache_u32[page_idx, rope_offset_u32] = T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
-                else:
-                    cache_u32[T.Cast("int64", page_idx), T.Cast("int64", rope_offset_u32)] = (
-                        T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
-                    )
+                    elem = lane * rope_pack_elems
+                    rope_input = input_base_offset + token_id * input_row_stride + nope_dim + elem
+                    if use_i32_addresses:
+                        lo = T.reinterpret("uint16", input_storage[rope_input])
+                        hi = T.reinterpret("uint16", input_storage[rope_input + 1])
+                    else:
+                        rope_input_i64 = (
+                            T.Cast("int64", input_base_offset)
+                            + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
+                            + T.Cast("int64", nope_dim + elem)
+                        )
+                        lo = T.reinterpret("uint16", input_storage[rope_input_i64])
+                        hi = T.reinterpret("uint16", input_storage[rope_input_i64 + T.Cast("int64", 1)])
+                    rope_offset_u32 = (token_offset * token_stride_bytes + nope_dim) // (2 * rope_pack_elems) + lane
+                    if use_i32_addresses:
+                        cache_u32[page_idx, rope_offset_u32] = T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
+                    else:
+                        cache_u32[T.Cast("int64", page_idx), T.Cast("int64", rope_offset_u32)] = (
+                            T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
+                        )
 
     return pack_store_flashmla_cache_decode_x4_kernel
 
@@ -282,6 +289,7 @@ def _tilelang_pack_store_flashmla_cache_decode_x4_fp32_kernel(
     page_size: int,
     input_base_offset: int,
     input_row_stride: int,
+    compile_profile: str = "dsa_full",
 ):
     import tilelang
     import tilelang.language as T
@@ -328,7 +336,11 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
     @_tilelang_jit(
         tilelang,
         "dsv4_flashmla_cache_pack_store_decode_x4_fp32",
-        pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile=compile_profile,
+        ),
     )
     def pack_store_flashmla_cache_decode_x4_fp32_kernel(
         input_storage: T.Tensor[(num_input_elements,), T.float32],
@@ -341,57 +353,59 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
             lane = tx % 32
             warp = tx // 32
             loc = indices[token_id]
-            page_idx, token_offset = page_index_and_offset(loc)
+            loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+            if loc_valid:
+                page_idx, token_offset = page_index_and_offset(loc)
 
-            if warp < scale_dim:
-                fvals = T.alloc_local((vector_elems,), dtype=T.float32)
-                local_amax = T.alloc_local((1,), dtype=T.float32)
-                tile_amax = T.alloc_local((1,), dtype=T.float32)
-                elem_base = warp * tile_dim + lane * vector_elems
-                input_base_i64 = (
-                    T.Cast("int64", input_base_offset)
-                    + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
-                    + T.Cast("int64", elem_base)
-                )
-                local_amax[0] = 0.0
-                if lane < 16:
-                    for vec in T.vectorized(vector_elems):
-                        fvals[vec] = input_storage[input_base_i64 + T.Cast("int64", vec)]
-                        local_amax[0] = T.max(local_amax[0], abs_f32(fvals[vec]))
-                tile_amax[0] = T.warp_reduce_max(local_amax[0])
-                exp_scale = pow2_exp_scale(tile_amax[0] / 448.0)
-                scale_byte = T.Cast("uint8", exp_scale + 127)
-                inv_scale = T.reinterpret("float32", (127 - exp_scale) << 23)
-                if lane == 0:
-                    scale_offset = page_size * token_stride_bytes + token_offset * (scale_dim + 1) + warp
-                    cache_u8[T.Cast("int64", page_idx), T.Cast("int64", scale_offset)] = scale_byte
-                if lane < 16:
-                    tile_offset = token_offset * token_stride_bytes + elem_base
-                    packed = T.call_extern(
-                        "uint32",
-                        "tl_dsv4_pack_fp8x4_e4m3_u32",
-                        T.clamp(fvals[0] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[1] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[2] * inv_scale, -448.0, 448.0),
-                        T.clamp(fvals[3] * inv_scale, -448.0, 448.0),
+                if warp < scale_dim:
+                    fvals = T.alloc_local((vector_elems,), dtype=T.float32)
+                    local_amax = T.alloc_local((1,), dtype=T.float32)
+                    tile_amax = T.alloc_local((1,), dtype=T.float32)
+                    elem_base = warp * tile_dim + lane * vector_elems
+                    input_base_i64 = (
+                        T.Cast("int64", input_base_offset)
+                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
+                        + T.Cast("int64", elem_base)
                     )
-                    T.stg32(cache_u8[T.Cast("int64", page_idx), T.Cast("int64", tile_offset)], packed)
-            else:
-                elem = lane * rope_pack_elems
-                rope_input_i64 = (
-                    T.Cast("int64", input_base_offset)
-                    + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
-                    + T.Cast("int64", nope_dim + elem)
-                )
-                lo = T.reinterpret("uint16", T.Cast("bfloat16", input_storage[rope_input_i64]))
-                hi = T.reinterpret(
-                    "uint16",
-                    T.Cast("bfloat16", input_storage[rope_input_i64 + T.Cast("int64", 1)]),
-                )
-                rope_offset_u32 = (token_offset * token_stride_bytes + nope_dim) // (2 * rope_pack_elems) + lane
-                cache_u32[T.Cast("int64", page_idx), T.Cast("int64", rope_offset_u32)] = (
-                    T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
-                )
+                    local_amax[0] = 0.0
+                    if lane < 16:
+                        for vec in T.vectorized(vector_elems):
+                            fvals[vec] = input_storage[input_base_i64 + T.Cast("int64", vec)]
+                            local_amax[0] = T.max(local_amax[0], abs_f32(fvals[vec]))
+                    tile_amax[0] = T.warp_reduce_max(local_amax[0])
+                    exp_scale = pow2_exp_scale(tile_amax[0] / 448.0)
+                    scale_byte = T.Cast("uint8", exp_scale + 127)
+                    inv_scale = T.reinterpret("float32", (127 - exp_scale) << 23)
+                    if lane == 0:
+                        scale_offset = page_size * token_stride_bytes + token_offset * (scale_dim + 1) + warp
+                        cache_u8[T.Cast("int64", page_idx), T.Cast("int64", scale_offset)] = scale_byte
+                    if lane < 16:
+                        tile_offset = token_offset * token_stride_bytes + elem_base
+                        packed = T.call_extern(
+                            "uint32",
+                            "tl_dsv4_pack_fp8x4_e4m3_u32",
+                            T.clamp(fvals[0] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[1] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[2] * inv_scale, -448.0, 448.0),
+                            T.clamp(fvals[3] * inv_scale, -448.0, 448.0),
+                        )
+                        T.stg32(cache_u8[T.Cast("int64", page_idx), T.Cast("int64", tile_offset)], packed)
+                else:
+                    elem = lane * rope_pack_elems
+                    rope_input_i64 = (
+                        T.Cast("int64", input_base_offset)
+                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
+                        + T.Cast("int64", nope_dim + elem)
+                    )
+                    lo = T.reinterpret("uint16", T.Cast("bfloat16", input_storage[rope_input_i64]))
+                    hi = T.reinterpret(
+                        "uint16",
+                        T.Cast("bfloat16", input_storage[rope_input_i64 + T.Cast("int64", 1)]),
+                    )
+                    rope_offset_u32 = (token_offset * token_stride_bytes + nope_dim) // (2 * rope_pack_elems) + lane
+                    cache_u32[T.Cast("int64", page_idx), T.Cast("int64", rope_offset_u32)] = (
+                        T.Cast("uint32", lo) | (T.Cast("uint32", hi) << 16)
+                    )
 
     return pack_store_flashmla_cache_decode_x4_fp32_kernel
 
@@ -1839,6 +1853,441 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
     return pack_store_flashmla_cache_vector_x4_tile_fused_kernel
 
 @lru_cache(maxsize=None)
+def _tilelang_pack_store_flashmla_cache_prefill_tile_parallel_kernel(
+    input_dtype: str,
+    page_bytes: int,
+    page_size: int,
+    tokens_per_cta: int = 4,
+    compile_profile: str = "dsa_full",
+    full_tiles: bool = False,
+    rope_store_128: bool = False,
+    explicit_unroll_scale_pack: bool = False,
+):
+    import tilelang
+    import tilelang.language as T
+
+    if input_dtype not in {"bfloat16", "float32"}:
+        raise ValueError(f"Unsupported FlashMLA tile-parallel input dtype={input_dtype!r}")
+    if tokens_per_cta not in {4, 8}:
+        raise ValueError("FlashMLA tile-parallel path currently expects tokens_per_cta=4/8")
+
+    num_tokens = T.dynamic("num_tokens")
+    num_pages = T.dynamic("num_pages")
+    num_input_elements = T.dynamic("num_input_elements")
+    nope_dim = 448
+    rope_dim = 64
+    scale_dim = 7
+    tile_dim = 64
+    vector_elems = 4
+    token_stride_bytes = nope_dim + rope_dim * 2
+    rope_pack_elems = 2
+    halfwarps_per_token = 16 // tokens_per_cta
+    tile_rounds = (scale_dim + halfwarps_per_token - 1) // halfwarps_per_token
+    threads_per_token = halfwarps_per_token * 16
+    threads = tokens_per_cta * threads_per_token
+    page_size_is_pow2 = page_size > 0 and (page_size & (page_size - 1)) == 0
+    page_size_shift = page_size.bit_length() - 1 if page_size_is_pow2 else 0
+    page_size_mask = page_size - 1
+    prelude = r"""
+#include <tl_templates/musa/common.h>
+#include <tl_templates/musa/cvt.h>
+#include <tl_templates/musa/musa_fp8.h>
+__device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float x1, float x2, float x3) {
+  fp8_e4_4_t packed = tl::cvt_float_to_fp8e4m3_x4(make_float4(x0, x1, x2, x3));
+  return *reinterpret_cast<uint32_t*>(&packed);
+}
+"""
+
+    def pow2_scale_byte_and_inv(value):
+        clamped = T.max(value, 1.0e-4)
+        bits = T.reinterpret("uint32", clamped)
+        exp = (bits >> 23) & 0xFF
+        man_bits = bits & ((1 << 23) - 1)
+        exp_scale = T.Cast("int32", exp - 127 + T.if_then_else(man_bits != 0, 1, 0))
+        scale_byte = T.Cast("uint8", exp_scale + 127)
+        inv_scale = T.reinterpret("float32", (127 - exp_scale) << 23)
+        return scale_byte, inv_scale
+
+    def abs_f32(value):
+        return T.if_then_else(value < 0.0, -value, value)
+
+    def page_index_and_offset(loc):
+        if page_size_is_pow2:
+            return loc >> page_size_shift, loc & page_size_mask
+        return loc // page_size, loc % page_size
+
+    @_tilelang_jit(
+        tilelang,
+        (
+            f"dsv4_flashmla_cache_pack_store_prefill_tile_parallel_{input_dtype}_"
+            f"x{tokens_per_cta}_{compile_profile}_{'full' if full_tiles else 'tail'}_"
+            f"rope{'128' if rope_store_128 else '32'}_"
+            f"{'unroll_scale_pack' if explicit_unroll_scale_pack else 'serial_scale'}"
+        ),
+        pass_configs=_tilelang_musa_aggressive_pass_configs(
+            tilelang,
+            disable_index_promotion=True,
+            compile_profile=compile_profile,
+        ),
+    )
+    def pack_store_flashmla_cache_prefill_tile_parallel_kernel(
+        input_storage: T.Tensor[(num_input_elements,), input_dtype],
+        cache_u8: T.Tensor[(num_pages, page_bytes), T.uint8],
+        cache_u32: T.Tensor[(num_pages, page_bytes // 4), T.uint32],
+        indices: T.Tensor[(num_tokens,), T.int32],
+        input_base_offset: T.int64,
+        input_row_stride: T.int64,
+    ):
+        with T.Kernel(T.ceildiv(num_tokens, tokens_per_cta), threads=threads, prelude=prelude) as block_id:
+            tx = T.get_thread_binding()
+            token_group = tx // threads_per_token
+            token_lane = tx - token_group * threads_per_token
+            tile_half = token_lane // 16
+            lane = token_lane - tile_half * 16
+            elem_base = lane * vector_elems
+            token_id = block_id * tokens_per_cta + token_group
+            valid = full_tiles or token_id < num_tokens
+
+            if valid:
+                loc = indices[token_id]
+                loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+                if loc_valid:
+                    page_idx, token_offset = page_index_and_offset(loc)
+                    page_idx_i64 = T.Cast("int64", page_idx)
+                    token_value_offset_i64 = T.Cast("int64", token_offset) * T.Cast("int64", token_stride_bytes)
+                    scale_base_i64 = T.Cast("int64", page_size * token_stride_bytes) + T.Cast(
+                        "int64", token_offset * (scale_dim + 1)
+                    )
+                    input_token_base_i64 = (
+                        T.Cast("int64", input_base_offset)
+                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
+                    )
+
+                    if explicit_unroll_scale_pack and tokens_per_cta == 8:
+                        # Split the 7 NoPE tiles into contiguous 4+3 groups so
+                        # lane0 can pack scale bytes into two aligned ST.B32s.
+                        if tile_half == 0:
+                            vals_0 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_0 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_0 = input_token_base_i64 + T.Cast(
+                                "int64", 0 * tile_dim + elem_base
+                            )
+                            local_amax_0[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_0[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_0 + T.Cast("int64", vec)],
+                                )
+                                local_amax_0[0] = T.max(local_amax_0[0], abs_f32(vals_0[vec]))
+
+                            local_amax_0[0] = T.max(local_amax_0[0], T.shfl_xor(local_amax_0[0], 8))
+                            local_amax_0[0] = T.max(local_amax_0[0], T.shfl_xor(local_amax_0[0], 4))
+                            local_amax_0[0] = T.max(local_amax_0[0], T.shfl_xor(local_amax_0[0], 2))
+                            local_amax_0[0] = T.max(local_amax_0[0], T.shfl_xor(local_amax_0[0], 1))
+
+                            scale_byte_0, inv_scale_0 = pow2_scale_byte_and_inv(local_amax_0[0] / 448.0)
+                            tile_offset_i64_0 = token_value_offset_i64 + T.Cast(
+                                "int64", 0 * tile_dim + elem_base
+                            )
+                            packed_0 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_0[0] * inv_scale_0, -448.0, 448.0),
+                                T.clamp(vals_0[1] * inv_scale_0, -448.0, 448.0),
+                                T.clamp(vals_0[2] * inv_scale_0, -448.0, 448.0),
+                                T.clamp(vals_0[3] * inv_scale_0, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_0], packed_0)
+                            vals_1 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_1 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_1 = input_token_base_i64 + T.Cast(
+                                "int64", 1 * tile_dim + elem_base
+                            )
+                            local_amax_1[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_1[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_1 + T.Cast("int64", vec)],
+                                )
+                                local_amax_1[0] = T.max(local_amax_1[0], abs_f32(vals_1[vec]))
+
+                            local_amax_1[0] = T.max(local_amax_1[0], T.shfl_xor(local_amax_1[0], 8))
+                            local_amax_1[0] = T.max(local_amax_1[0], T.shfl_xor(local_amax_1[0], 4))
+                            local_amax_1[0] = T.max(local_amax_1[0], T.shfl_xor(local_amax_1[0], 2))
+                            local_amax_1[0] = T.max(local_amax_1[0], T.shfl_xor(local_amax_1[0], 1))
+
+                            scale_byte_1, inv_scale_1 = pow2_scale_byte_and_inv(local_amax_1[0] / 448.0)
+                            tile_offset_i64_1 = token_value_offset_i64 + T.Cast(
+                                "int64", 1 * tile_dim + elem_base
+                            )
+                            packed_1 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_1[0] * inv_scale_1, -448.0, 448.0),
+                                T.clamp(vals_1[1] * inv_scale_1, -448.0, 448.0),
+                                T.clamp(vals_1[2] * inv_scale_1, -448.0, 448.0),
+                                T.clamp(vals_1[3] * inv_scale_1, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_1], packed_1)
+                            vals_2 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_2 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_2 = input_token_base_i64 + T.Cast(
+                                "int64", 2 * tile_dim + elem_base
+                            )
+                            local_amax_2[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_2[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_2 + T.Cast("int64", vec)],
+                                )
+                                local_amax_2[0] = T.max(local_amax_2[0], abs_f32(vals_2[vec]))
+
+                            local_amax_2[0] = T.max(local_amax_2[0], T.shfl_xor(local_amax_2[0], 8))
+                            local_amax_2[0] = T.max(local_amax_2[0], T.shfl_xor(local_amax_2[0], 4))
+                            local_amax_2[0] = T.max(local_amax_2[0], T.shfl_xor(local_amax_2[0], 2))
+                            local_amax_2[0] = T.max(local_amax_2[0], T.shfl_xor(local_amax_2[0], 1))
+
+                            scale_byte_2, inv_scale_2 = pow2_scale_byte_and_inv(local_amax_2[0] / 448.0)
+                            tile_offset_i64_2 = token_value_offset_i64 + T.Cast(
+                                "int64", 2 * tile_dim + elem_base
+                            )
+                            packed_2 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_2[0] * inv_scale_2, -448.0, 448.0),
+                                T.clamp(vals_2[1] * inv_scale_2, -448.0, 448.0),
+                                T.clamp(vals_2[2] * inv_scale_2, -448.0, 448.0),
+                                T.clamp(vals_2[3] * inv_scale_2, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_2], packed_2)
+                            vals_3 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_3 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_3 = input_token_base_i64 + T.Cast(
+                                "int64", 3 * tile_dim + elem_base
+                            )
+                            local_amax_3[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_3[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_3 + T.Cast("int64", vec)],
+                                )
+                                local_amax_3[0] = T.max(local_amax_3[0], abs_f32(vals_3[vec]))
+
+                            local_amax_3[0] = T.max(local_amax_3[0], T.shfl_xor(local_amax_3[0], 8))
+                            local_amax_3[0] = T.max(local_amax_3[0], T.shfl_xor(local_amax_3[0], 4))
+                            local_amax_3[0] = T.max(local_amax_3[0], T.shfl_xor(local_amax_3[0], 2))
+                            local_amax_3[0] = T.max(local_amax_3[0], T.shfl_xor(local_amax_3[0], 1))
+
+                            scale_byte_3, inv_scale_3 = pow2_scale_byte_and_inv(local_amax_3[0] / 448.0)
+                            tile_offset_i64_3 = token_value_offset_i64 + T.Cast(
+                                "int64", 3 * tile_dim + elem_base
+                            )
+                            packed_3 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_3[0] * inv_scale_3, -448.0, 448.0),
+                                T.clamp(vals_3[1] * inv_scale_3, -448.0, 448.0),
+                                T.clamp(vals_3[2] * inv_scale_3, -448.0, 448.0),
+                                T.clamp(vals_3[3] * inv_scale_3, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_3], packed_3)
+                            if lane == 0:
+                                scale_pack_0 = (
+                                    T.Cast("uint32", scale_byte_0)
+                                    | (T.Cast("uint32", scale_byte_1) << 8)
+                                    | (T.Cast("uint32", scale_byte_2) << 16)
+                                    | (T.Cast("uint32", scale_byte_3) << 24)
+                                )
+                                cache_u32[page_idx_i64, scale_base_i64 // T.Cast("int64", 4)] = scale_pack_0
+                        else:
+                            vals_4 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_4 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_4 = input_token_base_i64 + T.Cast(
+                                "int64", 4 * tile_dim + elem_base
+                            )
+                            local_amax_4[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_4[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_4 + T.Cast("int64", vec)],
+                                )
+                                local_amax_4[0] = T.max(local_amax_4[0], abs_f32(vals_4[vec]))
+
+                            local_amax_4[0] = T.max(local_amax_4[0], T.shfl_xor(local_amax_4[0], 8))
+                            local_amax_4[0] = T.max(local_amax_4[0], T.shfl_xor(local_amax_4[0], 4))
+                            local_amax_4[0] = T.max(local_amax_4[0], T.shfl_xor(local_amax_4[0], 2))
+                            local_amax_4[0] = T.max(local_amax_4[0], T.shfl_xor(local_amax_4[0], 1))
+
+                            scale_byte_4, inv_scale_4 = pow2_scale_byte_and_inv(local_amax_4[0] / 448.0)
+                            tile_offset_i64_4 = token_value_offset_i64 + T.Cast(
+                                "int64", 4 * tile_dim + elem_base
+                            )
+                            packed_4 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_4[0] * inv_scale_4, -448.0, 448.0),
+                                T.clamp(vals_4[1] * inv_scale_4, -448.0, 448.0),
+                                T.clamp(vals_4[2] * inv_scale_4, -448.0, 448.0),
+                                T.clamp(vals_4[3] * inv_scale_4, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_4], packed_4)
+                            vals_5 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_5 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_5 = input_token_base_i64 + T.Cast(
+                                "int64", 5 * tile_dim + elem_base
+                            )
+                            local_amax_5[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_5[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_5 + T.Cast("int64", vec)],
+                                )
+                                local_amax_5[0] = T.max(local_amax_5[0], abs_f32(vals_5[vec]))
+
+                            local_amax_5[0] = T.max(local_amax_5[0], T.shfl_xor(local_amax_5[0], 8))
+                            local_amax_5[0] = T.max(local_amax_5[0], T.shfl_xor(local_amax_5[0], 4))
+                            local_amax_5[0] = T.max(local_amax_5[0], T.shfl_xor(local_amax_5[0], 2))
+                            local_amax_5[0] = T.max(local_amax_5[0], T.shfl_xor(local_amax_5[0], 1))
+
+                            scale_byte_5, inv_scale_5 = pow2_scale_byte_and_inv(local_amax_5[0] / 448.0)
+                            tile_offset_i64_5 = token_value_offset_i64 + T.Cast(
+                                "int64", 5 * tile_dim + elem_base
+                            )
+                            packed_5 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_5[0] * inv_scale_5, -448.0, 448.0),
+                                T.clamp(vals_5[1] * inv_scale_5, -448.0, 448.0),
+                                T.clamp(vals_5[2] * inv_scale_5, -448.0, 448.0),
+                                T.clamp(vals_5[3] * inv_scale_5, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_5], packed_5)
+                            vals_6 = T.alloc_local((vector_elems,), dtype=T.float32)
+                            local_amax_6 = T.alloc_local((1,), dtype=T.float32)
+                            input_tile_base_i64_6 = input_token_base_i64 + T.Cast(
+                                "int64", 6 * tile_dim + elem_base
+                            )
+                            local_amax_6[0] = 0.0
+                            for vec in T.vectorized(vector_elems):
+                                vals_6[vec] = T.Cast(
+                                    "float32",
+                                    input_storage[input_tile_base_i64_6 + T.Cast("int64", vec)],
+                                )
+                                local_amax_6[0] = T.max(local_amax_6[0], abs_f32(vals_6[vec]))
+
+                            local_amax_6[0] = T.max(local_amax_6[0], T.shfl_xor(local_amax_6[0], 8))
+                            local_amax_6[0] = T.max(local_amax_6[0], T.shfl_xor(local_amax_6[0], 4))
+                            local_amax_6[0] = T.max(local_amax_6[0], T.shfl_xor(local_amax_6[0], 2))
+                            local_amax_6[0] = T.max(local_amax_6[0], T.shfl_xor(local_amax_6[0], 1))
+
+                            scale_byte_6, inv_scale_6 = pow2_scale_byte_and_inv(local_amax_6[0] / 448.0)
+                            tile_offset_i64_6 = token_value_offset_i64 + T.Cast(
+                                "int64", 6 * tile_dim + elem_base
+                            )
+                            packed_6 = T.call_extern(
+                                "uint32",
+                                "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                T.clamp(vals_6[0] * inv_scale_6, -448.0, 448.0),
+                                T.clamp(vals_6[1] * inv_scale_6, -448.0, 448.0),
+                                T.clamp(vals_6[2] * inv_scale_6, -448.0, 448.0),
+                                T.clamp(vals_6[3] * inv_scale_6, -448.0, 448.0),
+                            )
+                            T.stg32(cache_u8[page_idx_i64, tile_offset_i64_6], packed_6)
+                            if lane == 0:
+                                scale_pack_1 = (
+                                    T.Cast("uint32", scale_byte_4)
+                                    | (T.Cast("uint32", scale_byte_5) << 8)
+                                    | (T.Cast("uint32", scale_byte_6) << 16)
+                                )
+                                cache_u32[
+                                    page_idx_i64,
+                                    (scale_base_i64 + T.Cast("int64", 4)) // T.Cast("int64", 4),
+                                ] = scale_pack_1
+                    else:
+                        for tile_round in T.serial(0, tile_rounds):
+                            tile_id = tile_round * halfwarps_per_token + tile_half
+                            if tile_id < scale_dim:
+                                vals = T.alloc_local((vector_elems,), dtype=T.float32)
+                                local_amax = T.alloc_local((1,), dtype=T.float32)
+                                input_tile_base_i64 = input_token_base_i64 + T.Cast(
+                                    "int64", tile_id * tile_dim + elem_base
+                                )
+                                local_amax[0] = 0.0
+                                for vec in T.vectorized(vector_elems):
+                                    vals[vec] = T.Cast(
+                                        "float32",
+                                        input_storage[input_tile_base_i64 + T.Cast("int64", vec)],
+                                    )
+                                    local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
+
+                                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 8))
+                                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 4))
+                                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 2))
+                                local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 1))
+
+                                scale_byte, inv_scale = pow2_scale_byte_and_inv(local_amax[0] / 448.0)
+                                if lane == 0:
+                                    cache_u8[
+                                        page_idx_i64,
+                                        scale_base_i64 + T.Cast("int64", tile_id),
+                                    ] = scale_byte
+
+                                tile_offset_i64 = token_value_offset_i64 + T.Cast(
+                                    "int64", tile_id * tile_dim + elem_base
+                                )
+                                packed = T.call_extern(
+                                    "uint32",
+                                    "tl_dsv4_pack_fp8x4_e4m3_u32",
+                                    T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                                    T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                                    T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                                    T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                                )
+                                T.stg32(cache_u8[page_idx_i64, tile_offset_i64], packed)
+                    if rope_store_128 and input_dtype == "bfloat16":
+                        if tile_half < 2 and lane < 4:
+                            rope_vec128 = tile_half * 4 + lane
+                            rope_elem = rope_vec128 * 8
+                            rope_input_i64 = input_token_base_i64 + T.Cast("int64", nope_dim + rope_elem)
+                            packed_rope = T.ldg128(
+                                input_storage[
+                                    rope_input_i64:
+                                    rope_input_i64 + T.Cast("int64", 8)
+                                ]
+                            )
+                            rope_offset_u32_i64 = (
+                                token_value_offset_i64 + T.Cast("int64", nope_dim + rope_elem * 2)
+                            ) // T.Cast("int64", 4)
+                            T.stg128(
+                                cache_u32[
+                                    page_idx_i64,
+                                    rope_offset_u32_i64: rope_offset_u32_i64 + T.Cast("int64", 4),
+                                ],
+                                packed_rope,
+                            )
+                    elif tile_half < 2:
+                        rope_elem_pair = tile_half * 16 + lane
+                        rope_elem = rope_elem_pair * rope_pack_elems
+                        rope_input_i64 = input_token_base_i64 + T.Cast("int64", nope_dim + rope_elem)
+                        if input_dtype == "bfloat16":
+                            lo = T.reinterpret("uint16", input_storage[rope_input_i64])
+                            hi = T.reinterpret("uint16", input_storage[rope_input_i64 + T.Cast("int64", 1)])
+                        else:
+                            lo = T.reinterpret("uint16", T.Cast("bfloat16", input_storage[rope_input_i64]))
+                            hi = T.reinterpret(
+                                "uint16",
+                                T.Cast("bfloat16", input_storage[rope_input_i64 + T.Cast("int64", 1)]),
+                            )
+                        rope_offset_u32_i64 = (
+                            token_value_offset_i64 + T.Cast("int64", nope_dim)
+                        ) // T.Cast("int64", 2 * rope_pack_elems) + T.Cast("int64", rope_elem_pair)
+                        cache_u32[page_idx_i64, rope_offset_u32_i64] = T.Cast("uint32", lo) | (
+                            T.Cast("uint32", hi) << 16
+                        )
+
+    return pack_store_flashmla_cache_prefill_tile_parallel_kernel
+
+@lru_cache(maxsize=None)
 def _tilelang_pack_store_flashmla_cache_c128_kernel(
     page_bytes: int,
     contiguous_indices: bool = False,
@@ -2558,27 +3007,31 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                 local_amax[0] = T.warp_reduce_max(local_amax[0])
 
                 loc = indices[token_id]
-                page_idx, token_offset = page_index_and_offset(loc)
-                page_idx_i64 = T.Cast("int64", page_idx)
-                token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
-                token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast("int64", 4)
+                loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+                if loc_valid:
+                    page_idx, token_offset = page_index_and_offset(loc)
+                    page_idx_i64 = T.Cast("int64", page_idx)
+                    token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
+                    token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast(
+                        "int64", 4
+                    )
 
-                scale = T.max(local_amax[0], 1.0e-4) / 448.0
-                inv_scale = 1.0 / scale
-                packed = T.call_extern(
-                    "uint32",
-                    "tl_dsv4_pack_fp8x4_e4m3_u32",
-                    T.clamp(vals[0] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[1] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[2] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[3] * inv_scale, -448.0, 448.0),
-                )
-                T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed)
-                if lane == 0:
-                    cache_u32[
-                        page_idx_i64,
-                        token_scale_offset_u32_i64,
-                    ] = T.reinterpret("uint32", scale)
+                    scale = T.max(local_amax[0], 1.0e-4) / 448.0
+                    inv_scale = 1.0 / scale
+                    packed = T.call_extern(
+                        "uint32",
+                        "tl_dsv4_pack_fp8x4_e4m3_u32",
+                        T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                    )
+                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed)
+                    if lane == 0:
+                        cache_u32[
+                            page_idx_i64,
+                            token_scale_offset_u32_i64,
+                        ] = T.reinterpret("uint32", scale)
 
     return pack_store_indexer_cache_decode_x4_kernel
 
@@ -2588,6 +3041,7 @@ def _tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel(
     page_bytes: int,
     page_size: int,
     tokens_per_cta: int = 8,
+    compile_profile: str = "default",
     full_tiles: bool = False,
 ):
     import tilelang
@@ -2645,7 +3099,7 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
         tilelang,
         (
             f"dsv4_flashmla_cache_pack_store_prefill_subwarp16_{input_dtype}_"
-            f"x{tokens_per_cta}_{'full' if full_tiles else 'tail'}"
+            f"x{tokens_per_cta}_{compile_profile}_{'full' if full_tiles else 'tail'}"
         ),
         pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=True),
     )
@@ -2666,66 +3120,68 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
 
             if valid:
                 loc = indices[token_id]
-                page_idx, token_offset = page_index_and_offset(loc)
-                page_idx_i64 = T.Cast("int64", page_idx)
-                token_value_offset_i64 = T.Cast("int64", token_offset) * T.Cast("int64", token_stride_bytes)
-                input_token_base_i64 = (
-                    T.Cast("int64", input_base_offset)
-                    + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
-                )
-
-                for tile_id in T.serial(0, scale_dim):
-                    vals = T.alloc_local((vector_elems,), dtype=T.float32)
-                    local_amax = T.alloc_local((1,), dtype=T.float32)
-                    elem_base = lane * vector_elems
-                    input_tile_base_i64 = input_token_base_i64 + T.Cast("int64", tile_id * tile_dim + elem_base)
-                    local_amax[0] = 0.0
-                    for vec in T.vectorized(vector_elems):
-                        vals[vec] = T.Cast("float32", input_storage[input_tile_base_i64 + T.Cast("int64", vec)])
-                        local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
-
-                    local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 8))
-                    local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 4))
-                    local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 2))
-                    local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 1))
-
-                    scale_byte, inv_scale = pow2_scale_byte_and_inv(local_amax[0] / 448.0)
-                    if lane == 0:
-                        scale_offset_i64 = T.Cast("int64", page_size * token_stride_bytes) + T.Cast(
-                            "int64", token_offset * (scale_dim + 1) + tile_id
-                        )
-                        cache_u8[page_idx_i64, scale_offset_i64] = scale_byte
-
-                    tile_offset_i64 = token_value_offset_i64 + T.Cast("int64", tile_id * tile_dim + elem_base)
-                    packed = T.call_extern(
-                        "uint32",
-                        "tl_dsv4_pack_fp8x4_e4m3_u32",
-                        T.clamp(vals[0] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[1] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[2] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+                if loc_valid:
+                    page_idx, token_offset = page_index_and_offset(loc)
+                    page_idx_i64 = T.Cast("int64", page_idx)
+                    token_value_offset_i64 = T.Cast("int64", token_offset) * T.Cast("int64", token_stride_bytes)
+                    input_token_base_i64 = (
+                        T.Cast("int64", input_base_offset)
+                        + T.Cast("int64", token_id) * T.Cast("int64", input_row_stride)
                     )
-                    T.stg32(cache_u8[page_idx_i64, tile_offset_i64], packed)
 
-                for rope_vec in T.vectorized(2):
-                    rope_elem_pair = lane * 2 + rope_vec
-                    rope_elem = rope_elem_pair * rope_pack_elems
-                    rope_input_i64 = input_token_base_i64 + T.Cast("int64", nope_dim + rope_elem)
-                    if input_dtype == "bfloat16":
-                        lo = T.reinterpret("uint16", input_storage[rope_input_i64])
-                        hi = T.reinterpret("uint16", input_storage[rope_input_i64 + T.Cast("int64", 1)])
-                    else:
-                        lo = T.reinterpret("uint16", T.Cast("bfloat16", input_storage[rope_input_i64]))
-                        hi = T.reinterpret(
-                            "uint16",
-                            T.Cast("bfloat16", input_storage[rope_input_i64 + T.Cast("int64", 1)]),
+                    for tile_id in T.serial(0, scale_dim):
+                        vals = T.alloc_local((vector_elems,), dtype=T.float32)
+                        local_amax = T.alloc_local((1,), dtype=T.float32)
+                        elem_base = lane * vector_elems
+                        input_tile_base_i64 = input_token_base_i64 + T.Cast("int64", tile_id * tile_dim + elem_base)
+                        local_amax[0] = 0.0
+                        for vec in T.vectorized(vector_elems):
+                            vals[vec] = T.Cast("float32", input_storage[input_tile_base_i64 + T.Cast("int64", vec)])
+                            local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
+
+                        local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 8))
+                        local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 4))
+                        local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 2))
+                        local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], 1))
+
+                        scale_byte, inv_scale = pow2_scale_byte_and_inv(local_amax[0] / 448.0)
+                        if lane == 0:
+                            scale_offset_i64 = T.Cast("int64", page_size * token_stride_bytes) + T.Cast(
+                                "int64", token_offset * (scale_dim + 1) + tile_id
+                            )
+                            cache_u8[page_idx_i64, scale_offset_i64] = scale_byte
+
+                        tile_offset_i64 = token_value_offset_i64 + T.Cast("int64", tile_id * tile_dim + elem_base)
+                        packed = T.call_extern(
+                            "uint32",
+                            "tl_dsv4_pack_fp8x4_e4m3_u32",
+                            T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                            T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                            T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                            T.clamp(vals[3] * inv_scale, -448.0, 448.0),
                         )
-                    rope_offset_u32_i64 = (
-                        token_value_offset_i64 + T.Cast("int64", nope_dim)
-                    ) // T.Cast("int64", 2 * rope_pack_elems) + T.Cast("int64", rope_elem_pair)
-                    cache_u32[page_idx_i64, rope_offset_u32_i64] = T.Cast("uint32", lo) | (
-                        T.Cast("uint32", hi) << 16
-                    )
+                        T.stg32(cache_u8[page_idx_i64, tile_offset_i64], packed)
+
+                    for rope_vec in T.vectorized(2):
+                        rope_elem_pair = lane * 2 + rope_vec
+                        rope_elem = rope_elem_pair * rope_pack_elems
+                        rope_input_i64 = input_token_base_i64 + T.Cast("int64", nope_dim + rope_elem)
+                        if input_dtype == "bfloat16":
+                            lo = T.reinterpret("uint16", input_storage[rope_input_i64])
+                            hi = T.reinterpret("uint16", input_storage[rope_input_i64 + T.Cast("int64", 1)])
+                        else:
+                            lo = T.reinterpret("uint16", T.Cast("bfloat16", input_storage[rope_input_i64]))
+                            hi = T.reinterpret(
+                                "uint16",
+                                T.Cast("bfloat16", input_storage[rope_input_i64 + T.Cast("int64", 1)]),
+                            )
+                        rope_offset_u32_i64 = (
+                            token_value_offset_i64 + T.Cast("int64", nope_dim)
+                        ) // T.Cast("int64", 2 * rope_pack_elems) + T.Cast("int64", rope_elem_pair)
+                        cache_u32[page_idx_i64, rope_offset_u32_i64] = T.Cast("uint32", lo) | (
+                            T.Cast("uint32", hi) << 16
+                        )
 
     return pack_store_flashmla_cache_prefill_subwarp16_kernel
 
@@ -2808,36 +3264,40 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                     local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], T.int32(1) << stage))
 
                 loc = indices[token_id]
-                page_idx, token_offset = page_index_and_offset(loc)
-                page_idx_i64 = T.Cast("int64", page_idx)
-                token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
-                token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast("int64", 4)
+                loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
+                if loc_valid:
+                    page_idx, token_offset = page_index_and_offset(loc)
+                    page_idx_i64 = T.Cast("int64", page_idx)
+                    token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
+                    token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast(
+                        "int64", 4
+                    )
 
-                scale = T.max(local_amax[0], 1.0e-4) / 448.0
-                inv_scale = 1.0 / scale
-                packed0 = T.call_extern(
-                    "uint32",
-                    "tl_dsv4_pack_fp8x4_e4m3_u32",
-                    T.clamp(vals[0] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[1] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[2] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[3] * inv_scale, -448.0, 448.0),
-                )
-                packed1 = T.call_extern(
-                    "uint32",
-                    "tl_dsv4_pack_fp8x4_e4m3_u32",
-                    T.clamp(vals[4] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[5] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[6] * inv_scale, -448.0, 448.0),
-                    T.clamp(vals[7] * inv_scale, -448.0, 448.0),
-                )
-                T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed0)
-                T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64 + 4], packed1)
-                if lane == 0:
-                    cache_u32[
-                        page_idx_i64,
-                        token_scale_offset_u32_i64,
-                    ] = T.reinterpret("uint32", scale)
+                    scale = T.max(local_amax[0], 1.0e-4) / 448.0
+                    inv_scale = 1.0 / scale
+                    packed0 = T.call_extern(
+                        "uint32",
+                        "tl_dsv4_pack_fp8x4_e4m3_u32",
+                        T.clamp(vals[0] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[1] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[2] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[3] * inv_scale, -448.0, 448.0),
+                    )
+                    packed1 = T.call_extern(
+                        "uint32",
+                        "tl_dsv4_pack_fp8x4_e4m3_u32",
+                        T.clamp(vals[4] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[5] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[6] * inv_scale, -448.0, 448.0),
+                        T.clamp(vals[7] * inv_scale, -448.0, 448.0),
+                    )
+                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed0)
+                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64 + 4], packed1)
+                    if lane == 0:
+                        cache_u32[
+                            page_idx_i64,
+                            token_scale_offset_u32_i64,
+                        ] = T.reinterpret("uint32", scale)
 
     return pack_store_indexer_cache_prefill_x8_kernel
 
@@ -2860,6 +3320,7 @@ __all__ = [
     '_tilelang_pack_store_flashmla_cache_c128_page_tile_kernel',
     '_tilelang_pack_store_flashmla_cache_vector_x4_remap_kernel',
     '_tilelang_pack_store_flashmla_cache_vector_x4_tile_fused_kernel',
+    '_tilelang_pack_store_flashmla_cache_prefill_tile_parallel_kernel',
     '_tilelang_pack_store_flashmla_cache_prefill_subwarp16_kernel',
     '_tilelang_pack_store_flashmla_cache_vector_kernel',
     '_tilelang_store_flashmla_cache_kernel',

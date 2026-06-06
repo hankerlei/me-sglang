@@ -19,7 +19,7 @@
 #include <vector>
 #include <musa_bf16.h>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__MUSACC__)
 #include <sgl_kernel/utils.cuh>
 #endif
 
@@ -60,12 +60,13 @@ struct _dtype_trait<__mt_bfloat16, void> {
   static constexpr DLDataType value = DLDataType{DLDataTypeCode::kDLBfloat, 16, 1};
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__MUSACC__)
 template <>
 struct _dtype_trait<fp16_t, void> {
   static constexpr DLDataType value = DLDataType{DLDataTypeCode::kDLFloat, 16, 1};
 };
 
+#if !defined(__MUSACC__)
 template <>
 struct _dtype_trait<bf16_t, void> {
   static constexpr DLDataType value = DLDataType{DLDataTypeCode::kDLBfloat, 16, 1};
@@ -80,6 +81,7 @@ template <>
 struct _dtype_trait<bfloat16_t, void> {
   static constexpr DLDataType value = DLDataType{DLDataTypeCode::kDLBfloat, 16, 1};
 };
+#endif
 
 template <>
 struct _dtype_trait<fp8_e4m3_t, void> {
@@ -691,4 +693,3 @@ struct TensorMatcher {
 };
 
 }  // namespace host
-

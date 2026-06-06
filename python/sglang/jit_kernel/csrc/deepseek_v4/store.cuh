@@ -26,6 +26,7 @@ struct FusedStoreCacheParam {
   void* __restrict__ cache;
   const void* __restrict__ indices;
   uint32_t num_tokens;
+  uint32_t cache_pages;
 };
 
 template <typename Float, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
@@ -36,7 +37,7 @@ __global__ void fused_store_flashmla_cache(const FusedStoreCacheParam param) {
   constexpr int64_t kPageBytes = host::div_ceil(584 << kPageBits, 576) * 576;
 
   // each warp handles 64 elements, 8 warps, each block handles 1 row
-  const auto& [input, cache, indices, num_tokens] = param;
+  const auto& [input, cache, indices, num_tokens, cache_pages] = param;
   const uint32_t bid = blockIdx.x;
   const uint32_t tid = threadIdx.x;
   const uint32_t wid = tid / 32;
@@ -45,6 +46,11 @@ __global__ void fused_store_flashmla_cache(const FusedStoreCacheParam param) {
 
   // prefetch the index
   const auto index = static_cast<const IndicesT*>(indices)[bid];
+  const auto index_i64 = static_cast<int64_t>(index);
+  if (index_i64 < 0 || index_i64 >= (static_cast<int64_t>(cache_pages) << kPageBits)) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
   // always load the value from input (don't store if invalid)
   using Float2 = packed_t<Float>;
   const auto elems = static_cast<const Float2*>(input)[tid + bid * 256];
@@ -82,7 +88,7 @@ __global__ void fused_store_indexer_cache(const FusedStoreCacheParam param) {
   constexpr int64_t kPageBytes = 132 << kPageBits;
 
   // each warp handles 128 elements, 1 warp, each block handles multiple rows
-  const auto& [input, cache, indices, num_tokens] = param;
+  const auto& [input, cache, indices, num_tokens, cache_pages] = param;
   const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
   const auto global_wid = global_tid / 32;
   const auto lane_id = threadIdx.x % 32;
@@ -93,6 +99,11 @@ __global__ void fused_store_indexer_cache(const FusedStoreCacheParam param) {
 
   // prefetch the index
   const auto index = static_cast<const IndicesT*>(indices)[global_wid];
+  const auto index_i64 = static_cast<int64_t>(index);
+  if (index_i64 < 0 || index_i64 >= (static_cast<int64_t>(cache_pages) << kPageBits)) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
   // always load the value from input (don't store if invalid)
   using Float2 = packed_t<Float>;
   using InStorage = AlignedVector<Float2, 2>;
@@ -153,6 +164,7 @@ struct FusedStoreCacheFlashMLAKernel {
         .cache = cache.data_ptr(),
         .indices = indices.data_ptr(),
         .num_tokens = num_tokens,
+        .cache_pages = static_cast<uint32_t>(cache.shape()[0]),
     };
     const auto kBlockSize = 256;
     const auto num_blocks = num_tokens;
@@ -194,6 +206,7 @@ struct FusedStoreCacheIndexerKernel {
         .cache = cache.data_ptr(),
         .indices = indices.data_ptr(),
         .num_tokens = num_tokens,
+        .cache_pages = static_cast<uint32_t>(cache.shape()[0]),
     };
     const auto kBlockSize = 128;
     const auto num_blocks = div_ceil(num_tokens * 32, kBlockSize);
@@ -202,4 +215,3 @@ struct FusedStoreCacheIndexerKernel {
 };
 
 }  // namespace
-

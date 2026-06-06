@@ -578,6 +578,8 @@ class Envs:
     # Default reasoning_effort for dsv4 chat encoder when request doesn't set it.
     # Accepts "", "max", "high" (empty string means unset); other values filtered to None.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
+    # High-level kill switch for experimental DSV4 MUSA MoE dispatch.
+    SGLANG_DSV4_MUSA_MOE_EXPERIMENTAL = EnvBool(False)
 
     # CUDA kernels
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -609,6 +611,9 @@ class Envs:
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_TOPK_TRANSFORM_512_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(False)
+    SGLANG_OPT_FLASHMLA_SPARSE_PREFILL_C4_KVCACHE = EnvBool(False)
+    SGLANG_OPT_DSV4_FLASHMLA_LOCAL_DECODE_Q = EnvBool(True)
+    SGLANG_OPT_DSV4_FLASHMLA_LOCAL_PREFILL_Q = EnvBool(True)
     SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK512 = EnvBool(False)
     SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK1024 = EnvBool(False)
 

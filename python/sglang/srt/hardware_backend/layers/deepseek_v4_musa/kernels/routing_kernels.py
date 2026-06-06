@@ -26,18 +26,29 @@ def _hash_topk_tid2eid_dtype(tid2eid_dtype: str, T):
     raise ValueError(f"unsupported hash_topk tid2eid_dtype={tid2eid_dtype!r}")
 
 
+def _hash_topk_input_ids_dtype(input_ids_dtype: str, T):
+    input_ids_dtype = input_ids_dtype.lower().strip()
+    if input_ids_dtype == "int64":
+        return T.int64
+    if input_ids_dtype == "int32":
+        return T.int32
+    raise ValueError(f"unsupported hash_topk input_ids_dtype={input_ids_dtype!r}")
+
+
 @lru_cache(maxsize=None)
 def _tilelang_hash_topk_kernel(
     topk: int,
     num_fused_shared_experts: int,
     threads: int = 128,
     input_dtype: str = "float32",
+    input_ids_dtype: str = "int64",
     tid2eid_dtype: str = "int64",
 ):
     import tilelang
     import tilelang.language as T
 
     tl_input_dtype = _hash_topk_input_dtype(input_dtype, T)
+    tl_input_ids_dtype = _hash_topk_input_ids_dtype(input_ids_dtype, T)
     tl_tid2eid_dtype = _hash_topk_tid2eid_dtype(tid2eid_dtype, T)
     num_tokens = T.dynamic("num_tokens")
     num_experts = T.dynamic("num_experts")
@@ -50,14 +61,14 @@ def _tilelang_hash_topk_kernel(
     output_topk = topk + num_fused_shared_experts
     reduce_width = 1 << (topk - 1).bit_length()
 
-    @_tilelang_jit(tilelang, f"dsv4_hash_topk_{input_dtype}_{tid2eid_dtype}")
+    @_tilelang_jit(tilelang, f"dsv4_hash_topk_{input_dtype}_{input_ids_dtype}_{tid2eid_dtype}")
     def hash_topk_kernel(
         router_logits: T.StridedTensor[
             (num_tokens, num_experts),
             (router_logits_stride_m, router_logits_stride_n),
             tl_input_dtype,
         ],
-        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), T.int64],
+        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), tl_input_ids_dtype],
         tid2eid: T.StridedTensor[
             (vocab_size, topk),
             (tid2eid_stride_m, tid2eid_stride_n),
@@ -125,6 +136,7 @@ def _tilelang_hash_topk_warp_kernel(
     topk: int,
     num_fused_shared_experts: int,
     input_dtype: str = "float32",
+    input_ids_dtype: str = "int64",
     tid2eid_dtype: str = "int64",
 ):
     import tilelang
@@ -134,6 +146,7 @@ def _tilelang_hash_topk_warp_kernel(
         raise ValueError("warp hash_topk kernel requires topk + shared <= 32")
 
     tl_input_dtype = _hash_topk_input_dtype(input_dtype, T)
+    tl_input_ids_dtype = _hash_topk_input_ids_dtype(input_ids_dtype, T)
     tl_tid2eid_dtype = _hash_topk_tid2eid_dtype(tid2eid_dtype, T)
     num_tokens = T.dynamic("num_tokens")
     num_experts = T.dynamic("num_experts")
@@ -147,7 +160,7 @@ def _tilelang_hash_topk_warp_kernel(
 
     @_tilelang_jit(
         tilelang,
-        f"dsv4_hash_topk_warp_fast_{input_dtype}_{tid2eid_dtype}_k{topk}_s{num_fused_shared_experts}",
+        f"dsv4_hash_topk_warp_fast_{input_dtype}_{input_ids_dtype}_{tid2eid_dtype}_k{topk}_s{num_fused_shared_experts}",
         pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=False),
     )
     def hash_topk_warp_kernel(
@@ -156,7 +169,7 @@ def _tilelang_hash_topk_warp_kernel(
             (router_logits_stride_m, router_logits_stride_n),
             tl_input_dtype,
         ],
-        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), T.int64],
+        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), tl_input_ids_dtype],
         tid2eid: T.StridedTensor[
             (vocab_size, topk),
             (tid2eid_stride_m, tid2eid_stride_n),
@@ -196,6 +209,7 @@ def _tilelang_hash_topk_warp_block_kernel(
     num_fused_shared_experts: int,
     threads: int = 128,
     input_dtype: str = "float32",
+    input_ids_dtype: str = "int64",
     tid2eid_dtype: str = "int64",
 ):
     import tilelang
@@ -206,6 +220,7 @@ def _tilelang_hash_topk_warp_block_kernel(
         raise ValueError("warp-block hash_topk kernel requires topk + shared <= threads")
 
     tl_input_dtype = _hash_topk_input_dtype(input_dtype, T)
+    tl_input_ids_dtype = _hash_topk_input_ids_dtype(input_ids_dtype, T)
     tl_tid2eid_dtype = _hash_topk_tid2eid_dtype(tid2eid_dtype, T)
     num_tokens = T.dynamic("num_tokens")
     num_experts = T.dynamic("num_experts")
@@ -219,7 +234,7 @@ def _tilelang_hash_topk_warp_block_kernel(
 
     @_tilelang_jit(
         tilelang,
-        f"dsv4_hash_topk_warp_block_{input_dtype}_{tid2eid_dtype}_k{topk}_s{num_fused_shared_experts}_t{threads}",
+        f"dsv4_hash_topk_warp_block_{input_dtype}_{input_ids_dtype}_{tid2eid_dtype}_k{topk}_s{num_fused_shared_experts}_t{threads}",
         pass_configs=_tilelang_musa_aggressive_pass_configs(tilelang, disable_index_promotion=False),
     )
     def hash_topk_warp_block_kernel(
@@ -228,7 +243,7 @@ def _tilelang_hash_topk_warp_block_kernel(
             (router_logits_stride_m, router_logits_stride_n),
             tl_input_dtype,
         ],
-        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), T.int64],
+        input_ids: T.StridedTensor[(num_tokens,), (input_ids_stride_m,), tl_input_ids_dtype],
         tid2eid: T.StridedTensor[
             (vocab_size, topk),
             (tid2eid_stride_m, tid2eid_stride_n),

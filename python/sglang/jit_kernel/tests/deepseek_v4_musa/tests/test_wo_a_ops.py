@@ -63,6 +63,22 @@ def _assert_wo_a_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert float(diff.max().item()) <= 2.0
 
 
+def _assert_wo_a_repeat_exact(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    context: str,
+) -> None:
+    if torch.equal(actual, expected):
+        return
+    diff = (actual.float() - expected.float()).abs()
+    pytest.fail(
+        f"WO_A output is not repeat-deterministic for {context}: "
+        f"mismatch_count={int((actual != expected).sum().item())}/{actual.numel()}, "
+        f"max_abs_diff={float(diff.max().item()):.6g}"
+    )
+
+
 @pytest.mark.parametrize(
     "num_tokens,a_stride_t",
     [
@@ -89,6 +105,74 @@ def test_wo_a_tilelang_correctness_covers_dynamic_m_and_a_stride(
     assert out is not None
     assert tuple(out.shape) == (num_tokens, 1, WO_A_R)
     _assert_wo_a_close(out, _wo_a_ref(o, wo_a))
+
+
+@pytest.mark.parametrize("num_tokens,a_stride_t", [(20, WO_A_D), (20, 8 * WO_A_D)])
+def test_wo_a_tilelang_is_repeat_deterministic(
+    num_tokens: int,
+    a_stride_t: int,
+) -> None:
+    o, wo_a = _make_wo_a_inputs(num_tokens, a_stride_t)
+
+    expected = try_wo_a_strided_gemm_musa(o, wo_a)
+    assert expected is not None
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = try_wo_a_strided_gemm_musa(o, wo_a)
+        assert actual is not None
+        torch.musa.synchronize()
+        _assert_wo_a_repeat_exact(
+            actual,
+            expected,
+            context=(
+                f"repeat={repeat_idx}, num_tokens={num_tokens}, "
+                f"a_stride_t={a_stride_t}"
+            ),
+        )
+
+
+@pytest.mark.parametrize("a_stride_t", [WO_A_D, 8 * WO_A_D])
+def test_wo_a_tilelang_probe_row_is_batch_shape_invariant(a_stride_t: int) -> None:
+    device = get_musa_device()
+    torch.manual_seed(20261525 + a_stride_t)
+    num_tokens = 32
+
+    probe = torch.randn((WO_A_D,), device=device, dtype=torch.bfloat16)
+    wo_a = torch.randn((1, WO_A_R, WO_A_D), device=device, dtype=torch.bfloat16)
+
+    if a_stride_t == WO_A_D:
+        baseline_o = probe.view(1, 1, WO_A_D).contiguous()
+        o = torch.randn((num_tokens, 1, WO_A_D), device=device, dtype=torch.bfloat16)
+    else:
+        storage_groups = a_stride_t // WO_A_D
+        baseline_base = torch.empty(
+            (1, storage_groups, WO_A_D), device=device, dtype=torch.bfloat16
+        )
+        baseline_base.normal_()
+        baseline_base[0, 0].copy_(probe)
+        baseline_o = baseline_base[:, 0:1, :]
+        base = torch.randn(
+            (num_tokens, storage_groups, WO_A_D),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        o = base[:, 0:1, :]
+        assert o.stride(0) == a_stride_t
+
+    expected = try_wo_a_strided_gemm_musa(baseline_o, wo_a)
+    assert expected is not None
+    torch.musa.synchronize()
+    expected_row = expected[0].detach().clone()
+
+    probe_positions = [0, 17, num_tokens - 1]
+    for pos in probe_positions:
+        o[pos, 0].copy_(probe)
+
+    actual = try_wo_a_strided_gemm_musa(o, wo_a)
+    assert actual is not None
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_wo_a_close(actual[pos : pos + 1], expected_row.view(1, 1, WO_A_R))
 
 
 def test_wo_a_small_strided_dynamic_m_reuses_same_kernel_for_shape_changes() -> None:

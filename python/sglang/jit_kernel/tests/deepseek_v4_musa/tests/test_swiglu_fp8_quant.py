@@ -6,6 +6,7 @@ import pytest
 import torch
 import triton
 
+from sglang.jit_kernel.deepseek_v4 import silu_and_mul_masked_post_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
 from sglang.srt.layers.quantization import fp8_kernel
@@ -147,6 +148,124 @@ def _require_tilekernels_fp8_quant() -> torch.device:
     return device
 
 
+def _run_jit_masked_swiglu_quant_compile_case(
+    name: str,
+    device: torch.device,
+    num_experts: int,
+    num_tokens: int,
+    hidden: int,
+    masked_values: list[int],
+    swiglu_limit: float | None,
+) -> None:
+    torch.manual_seed(num_experts + num_tokens + hidden)
+    input = (
+        torch.randn(
+            (num_experts, num_tokens, hidden * 2),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    ).contiguous()
+    masked_m = torch.tensor(masked_values, device=device, dtype=torch.int32)
+
+    def call_kernel() -> tuple[torch.Tensor, torch.Tensor]:
+        output = torch.empty(
+            (num_experts, num_tokens, hidden),
+            device=device,
+            dtype=torch.float8_e4m3fn,
+        )
+        output_scale = torch.empty(
+            (num_experts, num_tokens, hidden // 128),
+            device=device,
+            dtype=torch.float32,
+        )
+        output.view(torch.uint8).zero_()
+        output_scale.zero_()
+        silu_and_mul_masked_post_quant(
+            input,
+            output,
+            output_scale,
+            128,
+            masked_m,
+            scale_ue8m0=False,
+            topk=8,
+            transposed=False,
+            swiglu_limit=swiglu_limit,
+            swizzle=False,
+        )
+        torch.musa.synchronize()
+        return output, output_scale
+
+    expected, expected_scale = call_kernel()
+    actual, actual_scale = call_kernel()
+    torch.testing.assert_close(
+        actual.view(torch.uint8).cpu(),
+        expected.view(torch.uint8).cpu(),
+        rtol=0,
+        atol=0,
+        msg=f"{name} output is not repeat deterministic",
+    )
+    torch.testing.assert_close(
+        actual_scale.cpu(),
+        expected_scale.cpu(),
+        rtol=0,
+        atol=0,
+        msg=f"{name} scale is not repeat deterministic",
+    )
+    for expert, valid_rows in enumerate(masked_values):
+        if valid_rows < num_tokens:
+            torch.testing.assert_close(
+                expected[expert, valid_rows:].view(torch.uint8).cpu(),
+                torch.zeros(
+                    (num_tokens - valid_rows, hidden),
+                    dtype=torch.uint8,
+                ),
+                rtol=0,
+                atol=0,
+                msg=f"{name} invalid output rows changed",
+            )
+            torch.testing.assert_close(
+                expected_scale[expert, valid_rows:].cpu(),
+                torch.zeros((num_tokens - valid_rows, hidden // 128)),
+                rtol=0,
+                atol=0,
+                msg=f"{name} invalid scale rows changed",
+            )
+
+
+def test_original_jit_masked_swiglu_quant_compiles_on_musa(monkeypatch) -> None:
+    device = get_musa_device()
+    monkeypatch.setenv("SGLANG_DSV4_MUSA_SWIGLU_QUANT_OPT_IN", "0")
+
+    _run_jit_masked_swiglu_quant_compile_case(
+        "small_no_limit",
+        device,
+        num_experts=4,
+        num_tokens=8,
+        hidden=256,
+        masked_values=[0, 1, 5, 8],
+        swiglu_limit=None,
+    )
+    _run_jit_masked_swiglu_quant_compile_case(
+        "small_limit",
+        device,
+        num_experts=4,
+        num_tokens=8,
+        hidden=256,
+        masked_values=[3, 0, 8, 2],
+        swiglu_limit=10.0,
+    )
+    _run_jit_masked_swiglu_quant_compile_case(
+        "ep_decode_like",
+        device,
+        num_experts=256,
+        num_tokens=16,
+        hidden=7168,
+        masked_values=[0, 1, 2, 3, 4, 5, 6, 7] * 32,
+        swiglu_limit=10.0,
+    )
+
+
 def test_tilekernels_per_token_fp8_quant_respects_row_threshold() -> None:
     device = _require_tilekernels_fp8_quant()
     small_x = torch.randn((16, 4096), device=device, dtype=torch.bfloat16)
@@ -215,6 +334,20 @@ def _assert_fp8_real_shape_mostly_exact(
         f"FP8 exact rate {exact_rate:.8f} is below {min_exact_rate:.8f}"
     )
 
+def _assert_repeat_exact(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+    if torch.equal(actual, expected):
+        return
+    mismatch_count = int((actual != expected).sum().item())
+    if actual.dtype.is_floating_point:
+        max_abs_diff = float((actual.float() - expected.float()).abs().max().item())
+        detail = f", max_abs_diff={max_abs_diff:.6g}"
+    else:
+        detail = ""
+    pytest.fail(
+        f"{name} is not repeat-deterministic: "
+        f"mismatch_count={mismatch_count}/{actual.numel()}{detail}"
+    )
+
 
 @pytest.mark.parametrize(
     ("rows", "hidden"),
@@ -251,6 +384,63 @@ def test_tilekernels_per_token_fp8_quant_matches_sglang_fallback_real_shapes(
             ref_q.view(torch.uint8).cpu(),
             rtol=0,
             atol=0,
+        )
+
+def test_tilekernels_per_token_fp8_quant_is_repeat_deterministic() -> None:
+    device = _require_tilekernels_fp8_quant()
+    rows = 512
+    hidden = 128
+    torch.manual_seed(20263225)
+    x = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16)
+
+    with envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.override(True):
+        expected_q, expected_s = fp8_kernel.sglang_per_token_group_quant_fp8(x, 128)
+        torch.musa.synchronize()
+        for repeat_idx in range(20):
+            actual_q, actual_s = fp8_kernel.sglang_per_token_group_quant_fp8(x, 128)
+            torch.musa.synchronize()
+            _assert_repeat_exact(
+                f"per_token_fp8_quant output repeat={repeat_idx}",
+                actual_q.view(torch.uint8),
+                expected_q.view(torch.uint8),
+            )
+            _assert_repeat_exact(
+                f"per_token_fp8_quant scale repeat={repeat_idx}",
+                actual_s,
+                expected_s,
+            )
+
+def test_tilekernels_per_token_fp8_quant_probe_row_is_batch_shape_invariant() -> None:
+    device = _require_tilekernels_fp8_quant()
+    hidden = 128
+    torch.manual_seed(20263325)
+    probe = torch.randn((hidden,), device=device, dtype=torch.bfloat16)
+
+    baseline_x = torch.randn((512, hidden), device=device, dtype=torch.bfloat16)
+    baseline_x[0].copy_(probe)
+    with envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.override(True):
+        baseline_q, baseline_s = fp8_kernel.sglang_per_token_group_quant_fp8(baseline_x, 128)
+    torch.musa.synchronize()
+    expected_q = baseline_q[0].detach().clone()
+    expected_s = baseline_s[0].detach().clone()
+
+    x = torch.randn((1024, hidden), device=device, dtype=torch.bfloat16)
+    probe_positions = [0, 17, 513, 1023]
+    for pos in probe_positions:
+        x[pos].copy_(probe)
+    with envs.SGLANG_OPT_USE_TILEKERNELS_FP8_QUANT.override(True):
+        actual_q, actual_s = fp8_kernel.sglang_per_token_group_quant_fp8(x, 128)
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"per_token_fp8_quant output pos={pos}",
+            actual_q[pos].view(torch.uint8),
+            expected_q.view(torch.uint8),
+        )
+        _assert_repeat_exact(
+            f"per_token_fp8_quant scale pos={pos}",
+            actual_s[pos],
+            expected_s,
         )
 
 
@@ -294,6 +484,97 @@ def test_silu_and_mul_contig_post_quant_musa_matches_reference_real_shapes(
     )
     torch.testing.assert_close(output_scale.cpu(), ref_scale.cpu(), rtol=1e-3, atol=1e-6)
     _assert_fp8_real_shape_mostly_exact(output, ref_quantized)
+
+def test_silu_and_mul_contig_post_quant_musa_is_repeat_deterministic() -> None:
+    device = _require_tilekernels_swiglu()
+    rows = 17
+    hidden2 = 256
+    quant_group_size = 128
+    torch.manual_seed(20263425)
+    input = torch.randn((rows, hidden2), device=device, dtype=torch.bfloat16)
+
+    expected = torch.empty((rows, hidden2 // 2), device=device, dtype=torch.float8_e4m3fn)
+    expected_scale = torch.empty((rows, 1), device=device, dtype=torch.float32)
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        expected,
+        expected_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = torch.empty_like(expected)
+        actual_scale = torch.empty_like(expected_scale)
+        silu_and_mul_contig_post_quant_musa(
+            input,
+            actual,
+            actual_scale,
+            quant_group_size,
+            scale_ue8m0=False,
+            transposed=False,
+        )
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"swiglu_contig_quant output repeat={repeat_idx}",
+            actual.view(torch.uint8),
+            expected.view(torch.uint8),
+        )
+        _assert_repeat_exact(
+            f"swiglu_contig_quant scale repeat={repeat_idx}",
+            actual_scale,
+            expected_scale,
+        )
+
+def test_silu_and_mul_contig_post_quant_musa_probe_row_is_batch_shape_invariant() -> None:
+    device = _require_tilekernels_swiglu()
+    hidden2 = 256
+    quant_group_size = 128
+    torch.manual_seed(20263525)
+    probe = torch.randn((hidden2,), device=device, dtype=torch.bfloat16)
+
+    baseline_input = probe.view(1, hidden2).clone()
+    baseline = torch.empty((1, hidden2 // 2), device=device, dtype=torch.float8_e4m3fn)
+    baseline_scale = torch.empty((1, 1), device=device, dtype=torch.float32)
+    silu_and_mul_contig_post_quant_musa(
+        baseline_input,
+        baseline,
+        baseline_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+    torch.musa.synchronize()
+    expected = baseline[0].detach().clone()
+    expected_scale = baseline_scale[0].detach().clone()
+
+    input = torch.randn((65, hidden2), device=device, dtype=torch.bfloat16)
+    probe_positions = [0, 17, 64]
+    for pos in probe_positions:
+        input[pos].copy_(probe)
+    actual = torch.empty((65, hidden2 // 2), device=device, dtype=torch.float8_e4m3fn)
+    actual_scale = torch.empty((65, 1), device=device, dtype=torch.float32)
+    silu_and_mul_contig_post_quant_musa(
+        input,
+        actual,
+        actual_scale,
+        quant_group_size,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        _assert_repeat_exact(
+            f"swiglu_contig_quant output pos={pos}",
+            actual[pos].view(torch.uint8),
+            expected.view(torch.uint8),
+        )
+        _assert_repeat_exact(
+            f"swiglu_contig_quant scale pos={pos}",
+            actual_scale[pos],
+            expected_scale,
+        )
 
 
 def test_silu_and_mul_contig_post_quant_musa_matches_reference() -> None:
@@ -414,6 +695,51 @@ def test_silu_and_mul_masked_post_quant_musa_only_updates_valid_expert_rows() ->
                 rtol=0,
                 atol=0,
             )
+
+def test_silu_and_mul_masked_post_quant_musa_is_repeat_deterministic() -> None:
+    device = _require_tilekernels_swiglu()
+    quant_group_size = 128
+    torch.manual_seed(20263625)
+    input = torch.randn((3, 5, 256), device=device, dtype=torch.bfloat16)
+    masked_m = torch.tensor([1, 0, 5], device=device, dtype=torch.int32)
+
+    expected = torch.empty((3, 5, 128), device=device, dtype=torch.float8_e4m3fn)
+    expected.view(torch.uint8).fill_(0xB8)
+    expected_scale = torch.full((3, 5, 1), -1.0, device=device, dtype=torch.float32)
+    silu_and_mul_masked_post_quant_musa(
+        input,
+        expected,
+        expected_scale,
+        quant_group_size,
+        masked_m,
+        scale_ue8m0=False,
+        transposed=False,
+    )
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        actual = torch.empty_like(expected)
+        actual.view(torch.uint8).fill_(0xB8)
+        actual_scale = torch.full_like(expected_scale, -1.0)
+        silu_and_mul_masked_post_quant_musa(
+            input,
+            actual,
+            actual_scale,
+            quant_group_size,
+            masked_m,
+            scale_ue8m0=False,
+            transposed=False,
+        )
+        torch.musa.synchronize()
+        _assert_repeat_exact(
+            f"swiglu_masked_quant output repeat={repeat_idx}",
+            actual.view(torch.uint8),
+            expected.view(torch.uint8),
+        )
+        _assert_repeat_exact(
+            f"swiglu_masked_quant scale repeat={repeat_idx}",
+            actual_scale,
+            expected_scale,
+        )
 
 
 def test_silu_and_mul_contig_post_quant_musa_uses_sm90_float32_scale_contract() -> None:

@@ -108,6 +108,8 @@ def combine_topk_swa_indices(
     window_size: int,
     compress_ratio: int,
     topk: int,
+    query_positions: Optional[torch.Tensor] = None,
+    swa_first_pos: Optional[torch.Tensor] = None,
     out_indices: Optional[torch.Tensor] = None,
     out_lens: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -133,6 +135,13 @@ def combine_topk_swa_indices(
         window_size: SWA window size.
         compress_ratio: must be ``>= 1`` even when topk==0.
         topk: configured topk; pass 0 for SWA-only layers.
+        query_positions: optional (num_tokens,) int32. Global 0-based
+            sequence position for each local query. CP round-robin must pass
+            this because local query offsets are no longer contiguous sequence
+            positions.
+        swa_first_pos: optional (num_reqs,) int32. First global sequence
+            position gathered into the SWA workspace for each request. Required
+            when ``query_positions`` is provided.
         out_indices: optional preallocated ``(num_tokens, combined_topk)``
             int32 buffer. If provided, the kernel writes the per-query prefix
             ``[0, topk_len + swa_len)``; positions beyond are not touched.
@@ -153,6 +162,19 @@ def combine_topk_swa_indices(
     assert compressed_base.dtype == torch.int32
     assert swa_base.dtype == torch.int32
     assert compress_ratio >= 1, "COMPRESS_RATIO must be >= 1 (use TOP_K=0 for SWA-only)"
+    has_query_positions = query_positions is not None
+    if has_query_positions:
+        assert query_positions is not None
+        assert swa_first_pos is not None
+        assert query_positions.dtype == torch.int32
+        assert query_positions.shape == (topk_indices.shape[0],)
+        assert swa_first_pos.dtype == torch.int32
+        assert swa_first_pos.shape == (seq_lens.shape[0],)
+        query_positions_arg = query_positions
+        swa_first_pos_arg = swa_first_pos
+    else:
+        query_positions_arg = query_start_loc
+        swa_first_pos_arg = gather_lens
 
     num_tokens = topk_indices.shape[0]
     num_reqs = seq_lens.shape[0]
@@ -189,12 +211,54 @@ def combine_topk_swa_indices(
         gather_lens,
         compressed_base,
         swa_base,
+        query_positions_arg,
+        swa_first_pos_arg,
         TOP_K=topk,
         COMPRESS_RATIO=compress_ratio,
         WINDOW_SIZE=window_size,
         PADDED_TOP_K=triton.next_power_of_2(topk_indices.shape[-1]),
+        HAS_QUERY_POSITIONS=has_query_positions,
     )
     return combined_indices, combined_lens
+
+
+def build_swa_token_ids_from_ranges(
+    swa_first_pos: torch.Tensor,
+    swa_gather_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    full_to_swa: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build flat SWA token IDs for explicit per-request positional ranges."""
+    assert swa_first_pos.dtype == torch.int32
+    assert swa_gather_lens.dtype == torch.int32
+    assert req_pool_indices.dtype == torch.int32
+    assert req_to_token.dtype == torch.int32
+    assert full_to_swa.dtype == torch.int64
+
+    num_reqs = swa_gather_lens.shape[0]
+    device = swa_gather_lens.device
+
+    swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+    swa_offsets[1:] = torch.cumsum(swa_gather_lens, dim=0).to(torch.int32)
+    total_swa = int(swa_offsets[-1].item())  # one CPU sync per chunk
+
+    swa_token_ids = torch.empty(total_swa, dtype=torch.int32, device=device)
+    if total_swa == 0:
+        return swa_token_ids, swa_offsets
+
+    NUM_WORKERS = 128
+    _build_swa_token_ids_kernel[(num_reqs, NUM_WORKERS)](
+        swa_token_ids,
+        swa_first_pos,
+        swa_gather_lens,
+        swa_offsets,
+        req_pool_indices,
+        req_to_token,
+        req_to_token.stride(0),
+        full_to_swa,
+    )
+    return swa_token_ids, swa_offsets
 
 
 def build_swa_token_ids(
@@ -245,24 +309,12 @@ def build_swa_token_ids(
         torch.int32
     )
     swa_first_pos = (seq_lens - swa_gather_lens).to(torch.int32)
-    swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
-    swa_offsets[1:] = torch.cumsum(swa_gather_lens, dim=0).to(torch.int32)
-    total_swa = int(swa_offsets[-1].item())  # one CPU sync per chunk
-
-    swa_token_ids = torch.empty(total_swa, dtype=torch.int32, device=device)
-    if total_swa == 0:
-        return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
-
-    NUM_WORKERS = 128
-    _build_swa_token_ids_kernel[(num_reqs, NUM_WORKERS)](
-        swa_token_ids,
-        swa_first_pos,
-        swa_gather_lens,
-        swa_offsets,
-        req_pool_indices,
-        req_to_token,
-        req_to_token.stride(0),
-        full_to_swa,
+    swa_token_ids, swa_offsets = build_swa_token_ids_from_ranges(
+        swa_first_pos=swa_first_pos,
+        swa_gather_lens=swa_gather_lens,
+        req_pool_indices=req_pool_indices,
+        req_to_token=req_to_token,
+        full_to_swa=full_to_swa,
     )
     return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
 
@@ -308,10 +360,13 @@ def _combine_topk_swa_indices_kernel(
     gather_lens_ptr,
     compressed_base_ptr,
     swa_base_ptr,
+    query_positions_ptr,
+    swa_first_pos_ptr,
     TOP_K: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
     PADDED_TOP_K: tl.constexpr,
+    HAS_QUERY_POSITIONS: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
     worker_id = tl.program_id(1)
@@ -335,7 +390,11 @@ def _combine_topk_swa_indices_kernel(
 
     for token_idx in range(query_start + worker_id, query_end, num_workers):
         token_idx_in_query = token_idx - query_start
-        pos = start_pos + token_idx_in_query
+        if HAS_QUERY_POSITIONS:
+            pos = tl.load(query_positions_ptr + token_idx)
+            gather_start = tl.load(swa_first_pos_ptr + batch_idx)
+        else:
+            pos = start_pos + token_idx_in_query
         # Both the C4 indexer and the C128 metadata builder emit
         # min((pos+1)//compress_ratio, topk_tokens) valid entries. Caller
         # passes TOP_K=0 for SWA-only layers to zero this out.
@@ -399,6 +458,7 @@ class SparsePrefillChunkCache:
     swa_first_pos: torch.Tensor  # (num_reqs,) int32
     swa_gather_lens: torch.Tensor  # (num_reqs,) int32
     swa_offsets: torch.Tensor  # (num_reqs+1,) int32
+    query_positions: Optional[torch.Tensor] = None  # (num_qo_tokens,) int32
 
     # c0 pre-computed combine output (entire input set is chunk-invariant).
     c0_combined_indices: torch.Tensor = field(default=None)
@@ -408,6 +468,11 @@ class SparsePrefillChunkCache:
     # c0, (total_compressed + total_swa, 1, 512) for c4/c128. Dequant kernels
     # write directly via ``out=workspace[slice]``.
     c0_workspace: torch.Tensor = field(default=None)
+    c0_pack_indices: Optional[torch.Tensor] = None
+    c0_pack_lens: Optional[torch.Tensor] = None
+    c0_pack_workspace: Optional[torch.Tensor] = None
+    c0_pack_swa_token_ids: Optional[torch.Tensor] = None
+    c0_pack_real_output_indices: Optional[torch.Tensor] = None
 
     # c128: positional layout of the c128 cache + pre-computed combine.
     c128_flat_token_ids: Optional[torch.Tensor] = None  # (num_reqs * c128_max,) int32
@@ -437,6 +502,8 @@ class SparsePrefillChunkCache:
         swa_window_size: int,
         swa_page_size: int,
         num_qo_tokens: int,
+        query_positions: Optional[torch.Tensor] = None,
+        c0_token_pack: Optional[int] = None,
     ) -> "SparsePrefillChunkCache":
         device = seq_lens.device
         num_reqs = seq_lens.shape[0]
@@ -444,16 +511,35 @@ class SparsePrefillChunkCache:
         query_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
         query_start_loc[1:] = torch.cumsum(extend_seq_lens, dim=0).to(torch.int32)
 
-        swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
-            build_swa_token_ids(
-                seq_lens=seq_lens,
-                extend_seq_lens=extend_seq_lens,
+        if query_positions is None:
+            swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
+                build_swa_token_ids(
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    full_to_swa=full_to_swa,
+                    swa_window=swa_window_size,
+                )
+            )
+        else:
+            assert query_positions.dtype == torch.int32
+            assert query_positions.shape == (num_qo_tokens,)
+            first_q_per_req = query_start_loc[:-1].long()
+            last_q_per_req = (query_start_loc[1:] - 1).long()
+            first_pos = query_positions[first_q_per_req]
+            last_pos = query_positions[last_q_per_req]
+            swa_first_pos = torch.clamp(first_pos - (swa_window_size - 1), min=0).to(
+                torch.int32
+            )
+            swa_gather_lens = (last_pos - swa_first_pos + 1).to(torch.int32)
+            swa_token_ids, swa_offsets = build_swa_token_ids_from_ranges(
+                swa_first_pos=swa_first_pos,
+                swa_gather_lens=swa_gather_lens,
                 req_pool_indices=req_pool_indices,
                 req_to_token=req_to_token,
                 full_to_swa=full_to_swa,
-                swa_window=swa_window_size,
             )
-        )
 
         cache = cls(
             num_reqs=num_reqs,
@@ -462,6 +548,7 @@ class SparsePrefillChunkCache:
             swa_page_size=swa_page_size,
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
+            query_positions=query_positions,
             swa_token_ids=swa_token_ids,
             swa_first_pos=swa_first_pos,
             swa_gather_lens=swa_gather_lens,
@@ -483,13 +570,108 @@ class SparsePrefillChunkCache:
             window_size=swa_window_size,
             compress_ratio=1,
             topk=0,
+            query_positions=query_positions,
+            swa_first_pos=swa_first_pos,
         )
         cache.c0_workspace = torch.empty(
             (swa_token_ids.shape[0], 1, WORKSPACE_DIM),
             dtype=torch.bfloat16,
             device=device,
         )
+        cache._maybe_init_c0_pack_padding(
+            extend_seq_lens=extend_seq_lens,
+            token_pack=c0_token_pack,
+        )
         return cache
+
+    def _maybe_init_c0_pack_padding(
+        self,
+        extend_seq_lens: torch.Tensor,
+        token_pack: Optional[int],
+    ) -> None:
+        if token_pack is None:
+            return
+        if token_pack not in (2, 4, 8):
+            return
+        if self.query_positions is not None:
+            return
+        if not torch.equal(self.swa_gather_lens, extend_seq_lens):
+            return
+
+        lens_cpu = [int(x) for x in extend_seq_lens.detach().cpu().tolist()]
+        padded_lens_cpu = [ceil_align(x, token_pack) for x in lens_cpu]
+        padded_num_qo_tokens = sum(padded_lens_cpu)
+
+        device = self.seq_lens.device
+        pack_swa_token_ids = torch.empty(
+            padded_num_qo_tokens, dtype=torch.int32, device=device
+        )
+        if padded_num_qo_tokens == self.num_qo_tokens:
+            real_output_indices = None
+        else:
+            real_output_indices = torch.empty(
+                self.num_qo_tokens, dtype=torch.long, device=device
+            )
+
+        src_q_start = 0
+        src_swa_start = 0
+        dst_start = 0
+        for real_len, padded_len in zip(lens_cpu, padded_lens_cpu):
+            if real_len > 0:
+                src_q_end = src_q_start + real_len
+                src_swa_end = src_swa_start + real_len
+                dst_end = dst_start + real_len
+                pack_swa_token_ids[dst_start:dst_end] = self.swa_token_ids[
+                    src_swa_start:src_swa_end
+                ]
+                if real_output_indices is not None:
+                    real_output_indices[src_q_start:src_q_end] = torch.arange(
+                        dst_start, dst_end, dtype=torch.long, device=device
+                    )
+                if padded_len > real_len:
+                    pack_swa_token_ids[dst_end : dst_start + padded_len] = (
+                        self.swa_token_ids[src_swa_end - 1]
+                    )
+                src_q_start = src_q_end
+                src_swa_start = src_swa_end
+            elif padded_len > 0:
+                pack_swa_token_ids[dst_start : dst_start + padded_len] = 0
+            dst_start += padded_len
+
+        self.c0_pack_workspace = torch.empty(
+            (padded_num_qo_tokens, 1, WORKSPACE_DIM),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self.c0_pack_swa_token_ids = pack_swa_token_ids
+        self.c0_pack_real_output_indices = real_output_indices
+
+        pack_topk = ceil_align(self.swa_window_size + token_pack - 1, 64)
+        pack_indices_cpu = []
+        pack_lens_cpu = []
+        req_base = 0
+        for padded_len in padded_lens_cpu:
+            for local_pos in range(padded_len):
+                if local_pos % token_pack == token_pack - 1:
+                    pack_start = local_pos - (token_pack - 1)
+                    start = max(0, pack_start - self.swa_window_size + 1)
+                else:
+                    start = max(0, local_pos - self.swa_window_size + 1)
+                end = local_pos
+                valid_len = max(0, end - start + 1)
+                row = [-1] * pack_topk
+                for offset in range(valid_len):
+                    row[offset] = req_base + start + offset
+                pack_indices_cpu.append(row)
+                pack_lens_cpu.append(valid_len)
+            req_base += padded_len
+
+        self.c0_pack_indices = torch.tensor(
+            pack_indices_cpu, dtype=torch.int32, device=device
+        )
+        self.c0_pack_lens = torch.tensor(
+            pack_lens_cpu, dtype=torch.int32, device=device
+        )
 
     def ensure_c128(self, c128_page_indices: torch.Tensor) -> None:
         """Populate c128-side fields from per-query c128 page indices.
@@ -536,6 +718,8 @@ class SparsePrefillChunkCache:
             window_size=self.swa_window_size,
             compress_ratio=128,
             topk=c128_max,
+            query_positions=self.query_positions,
+            swa_first_pos=self.swa_first_pos,
         )
 
         self.c128_flat_token_ids = flat_c128_ids
@@ -603,18 +787,9 @@ class SparsePrefillChunkCache:
         topk indices from ``c4_sparse_page_indices`` by inverting the
         page-table mapping embedded in ``c4_flat_token_ids``.
         """
-        raw_max = int(c4_sparse_raw_indices.max().item())
-        if raw_max <= 0:
-            # MUSA JIT kernel workaround: raw_indices not populated.
-            # Rebuild from c4_sparse_page_indices and c4_flat_token_ids.
-            topk_indices = _rebuild_topk_from_page_indices(
-                c4_sparse_page_indices,
-                self.c4_flat_token_ids,
-                self.c4_page_size,
-                self.num_reqs,
-            )
-        else:
-            topk_indices = c4_sparse_raw_indices
+        # The MUSA prefill indexer populates request-local raw indices for
+        # sparse prefill. Avoid a per-layer device sync to inspect/fallback.
+        topk_indices = c4_sparse_raw_indices
 
         topk = topk_indices.shape[-1]
         if self.c4_combined_indices is None:
@@ -638,6 +813,8 @@ class SparsePrefillChunkCache:
             window_size=self.swa_window_size,
             compress_ratio=4,
             topk=topk,
+            query_positions=self.query_positions,
+            swa_first_pos=self.swa_first_pos,
             out_indices=self.c4_combined_indices,
             out_lens=self.c4_combined_lens,
         )

@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from ..kernels.norm_rope_kernels import (
     _tilelang_compress_fused_norm_rope_inplace_kernel,
+    _tilelang_compress_fused_norm_rope_prefill_inplace_kernel,
     _tilelang_fused_norm_rope_inplace_kernel,
     _tilelang_hadamard128_inplace_kernel,
     _tilelang_neox_rope_hadamard_inplace_kernel_fast,
@@ -1367,6 +1368,40 @@ def compress_fused_norm_rope_prefill_inplace_musa(
     rows = _prefill_plan_rows(compress_plan)
     if rows.numel() == 0:
         return
+
+    if (
+        kv.device.type == "musa"
+        and kv.dtype in (torch.bfloat16, torch.float32)
+        and kv.dim() == 2
+        and kv.is_contiguous()
+        and weight.device == kv.device
+        and weight.dtype == kv.dtype
+        and weight.shape == (kv.shape[-1],)
+        and freq_cis.device == kv.device
+        and freq_cis.dtype == torch.complex64
+    ):
+        rope_dim = freq_cis.shape[-1] * 2
+        # Direct prefill keeps a different bf16 rounding path from the
+        # historical gather + fused_norm_rope + scatter implementation. Limit
+        # it to the validated DSV4 production shape; other shapes must preserve
+        # old-path bitwise behavior.
+        if kv.shape[-1] == 512 and rope_dim == 64:
+            freqs_real_imag = _view_as_real_freqs(freq_cis)
+            try:
+                kernel = _tilelang_compress_fused_norm_rope_prefill_inplace_kernel(
+                    kv.shape[-1],
+                    rope_dim,
+                    kv.dtype,
+                    "int32",
+                )
+                kernel(kv, weight, freqs_real_imag, rows, float(eps))
+                return
+            except Exception as exc:
+                if not _debug_musa_allow_torch_fallback():
+                    raise NotImplementedError(
+                        "DeepSeekV4 MUSA compress_fused_norm_rope_prefill direct TileLang path failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
 
     ragged_ids = rows[:, 0].to(device=kv.device, dtype=torch.long)
     positions = rows[:, 2].to(device=kv.device, dtype=torch.int32)

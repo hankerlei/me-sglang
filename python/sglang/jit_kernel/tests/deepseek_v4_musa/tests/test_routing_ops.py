@@ -12,6 +12,30 @@ mask_topk_ids_musa = MUSA_OPS.mask_topk_ids_musa
 topk_ids_logical_to_physical_static_musa = MUSA_OPS.topk_ids_logical_to_physical_static_musa
 
 
+def _require_real_tilelang_musa_test() -> None:
+    if os.environ.get("SGLANG_RUN_REAL_TILELANG_MUSA_TEST") != "1":
+        pytest.skip(
+            "set SGLANG_RUN_REAL_TILELANG_MUSA_TEST=1 "
+            "to run real TileLang MUSA kernel validation"
+        )
+    pytest.importorskip("tilelang")
+
+
+def _assert_repeat_exact(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+    if torch.equal(actual, expected):
+        return
+    mismatch_count = int((actual != expected).sum().item())
+    if actual.dtype.is_floating_point:
+        max_abs_diff = float((actual.float() - expected.float()).abs().max().item())
+        detail = f", max_abs_diff={max_abs_diff:.6g}"
+    else:
+        detail = ""
+    pytest.fail(
+        f"{name} is not repeat-deterministic: "
+        f"mismatch_count={mismatch_count}/{actual.numel()}{detail}"
+    )
+
+
 def tilelang_hash_topk_unavailable(*args, **kwargs) -> None:
     del args, kwargs
     return None
@@ -295,6 +319,36 @@ def test_hash_topk_musa_invokes_tilelang_fixed_expert_path(monkeypatch) -> None:
     assert len(calls) == 1
     assert calls[0][3] == 0
     assert calls[0][4] == 1.0
+    torch.testing.assert_close(weights, torch.full((2, 2), 0.5, dtype=torch.float32), rtol=0, atol=0)
+    torch.testing.assert_close(ids, torch.full((2, 2), 7, dtype=torch.int64), rtol=0, atol=0)
+
+
+def test_hash_topk_musa_keeps_int32_input_ids_for_tilelang(monkeypatch) -> None:
+    calls = []
+
+    def fake_try_tilelang_hash_topk_musa(
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        tid2eid: torch.Tensor,
+        num_fused_shared_experts: int,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(input_ids)
+        return (
+            torch.full((router_logits.shape[0], tid2eid.shape[1]), 0.5, dtype=torch.float32),
+            torch.full((router_logits.shape[0], tid2eid.shape[1]), 7, dtype=torch.int64),
+        )
+
+    monkeypatch.setattr(MUSA_OPS, "_try_tilelang_hash_topk_musa", fake_try_tilelang_hash_topk_musa)
+
+    weights, ids = hash_topk_musa(
+        torch.zeros((2, 8), dtype=torch.float32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+    )
+
+    assert len(calls) == 1
+    assert calls[0].dtype == torch.int32
     torch.testing.assert_close(weights, torch.full((2, 2), 0.5, dtype=torch.float32), rtol=0, atol=0)
     torch.testing.assert_close(ids, torch.full((2, 2), 7, dtype=torch.int64), rtol=0, atol=0)
 
@@ -868,6 +922,108 @@ def test_hash_topk_musa_real_tilelang_bfloat16_matches_reference_on_musa() -> No
     torch.testing.assert_close(weights.cpu(), expected_weights.cpu(), rtol=2e-3, atol=2e-3)
 
 
+def test_hash_topk_musa_real_tilelang_is_repeat_deterministic_on_musa() -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20261625)
+    num_tokens = 32
+    num_experts = 256
+    topk = 6
+    num_tid = 256
+    tid2eid = (
+        torch.arange(num_tid * topk, device=device, dtype=torch.int64).reshape(
+            num_tid, topk
+        )
+        * 19
+    ) % num_experts
+    input_ids = (torch.arange(num_tokens, device=device, dtype=torch.int64) * 7) % num_tid
+    router_logits = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+
+    expected_weights, expected_ids = MUSA_OPS._try_tilelang_hash_topk_musa(
+        router_logits,
+        input_ids,
+        tid2eid,
+        num_fused_shared_experts=0,
+        routed_scaling_factor=1.0,
+    )
+    assert expected_weights is not None
+    assert expected_ids is not None
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        weights, ids = MUSA_OPS._try_tilelang_hash_topk_musa(
+            router_logits,
+            input_ids,
+            tid2eid,
+            num_fused_shared_experts=0,
+            routed_scaling_factor=1.0,
+        )
+        assert weights is not None
+        assert ids is not None
+        torch.musa.synchronize()
+        prefix = f"repeat={repeat_idx}"
+        _assert_repeat_exact(f"hash_topk weights {prefix}", weights, expected_weights)
+        _assert_repeat_exact(f"hash_topk ids {prefix}", ids, expected_ids)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 32, 65, 129])
+def test_hash_topk_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20261725 + num_tokens)
+    num_experts = 256
+    topk = 6
+    num_tid = 256
+    tid2eid = (
+        torch.arange(num_tid * topk, device=device, dtype=torch.int64).reshape(
+            num_tid, topk
+        )
+        * 17
+    ) % num_experts
+    probe_logits = torch.randn((num_experts,), device=device, dtype=torch.float32)
+    probe_input_id = torch.tensor(37, device=device, dtype=torch.int64)
+
+    baseline_weights, baseline_ids = MUSA_OPS._try_tilelang_hash_topk_musa(
+        probe_logits.view(1, num_experts),
+        probe_input_id.view(1),
+        tid2eid,
+        num_fused_shared_experts=0,
+        routed_scaling_factor=1.0,
+    )
+    assert baseline_weights is not None
+    assert baseline_ids is not None
+    torch.musa.synchronize()
+    expected_weights = baseline_weights[0].detach().clone()
+    expected_ids = baseline_ids[0].detach().clone()
+
+    router_logits = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    input_ids = (torch.arange(num_tokens, device=device, dtype=torch.int64) * 11) % num_tid
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        router_logits[pos].copy_(probe_logits)
+        input_ids[pos].copy_(probe_input_id)
+
+    weights, ids = MUSA_OPS._try_tilelang_hash_topk_musa(
+        router_logits,
+        input_ids,
+        tid2eid,
+        num_fused_shared_experts=0,
+        routed_scaling_factor=1.0,
+    )
+    assert weights is not None
+    assert ids is not None
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        prefix = f"num_tokens={num_tokens}, pos={pos}"
+        torch.testing.assert_close(weights[pos].cpu(), expected_weights.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(ids[pos].cpu(), expected_ids.cpu(), rtol=0, atol=0)
+
+
 def _ordered_sqrtsoftplus_topk_ref(
     gating_output: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -959,6 +1115,107 @@ def test_moe_fused_gate_musa_real_tilelang_matches_order_and_tie_break() -> None
     expected_weights, expected_ids = _ordered_sqrtsoftplus_topk_ref(base, correction_bias, topk)
     torch.testing.assert_close(ids.cpu(), expected_ids.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(weights.cpu(), expected_weights.cpu(), rtol=1e-4, atol=1e-6)
+
+
+def test_moe_fused_gate_musa_real_tilelang_is_repeat_deterministic_on_musa() -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20261825)
+    num_tokens = 32
+    num_experts = 256
+    topk = 8
+    gating_output = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    correction_bias = torch.linspace(
+        -0.2, 0.2, steps=num_experts, device=device, dtype=torch.float32
+    )
+
+    expected = MUSA_OPS._try_tilelang_moe_fused_gate_musa(
+        gating_output,
+        correction_bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=None,
+        apply_routed_scaling_factor_on_output=False,
+    )
+    assert expected is not None
+    expected_weights, expected_ids = expected
+    torch.musa.synchronize()
+    for repeat_idx in range(20):
+        result = MUSA_OPS._try_tilelang_moe_fused_gate_musa(
+            gating_output,
+            correction_bias,
+            topk=topk,
+            scoring_func="sqrtsoftplus",
+            num_fused_shared_experts=0,
+            renormalize=True,
+            routed_scaling_factor=None,
+            apply_routed_scaling_factor_on_output=False,
+        )
+        assert result is not None
+        weights, ids = result
+        torch.musa.synchronize()
+        prefix = f"repeat={repeat_idx}"
+        _assert_repeat_exact(f"moe_fused_gate weights {prefix}", weights, expected_weights)
+        _assert_repeat_exact(f"moe_fused_gate ids {prefix}", ids, expected_ids)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 32, 65, 129])
+def test_moe_fused_gate_musa_real_tilelang_probe_row_is_batch_shape_invariant_on_musa(
+    num_tokens: int,
+) -> None:
+    _require_real_tilelang_musa_test()
+    device = get_musa_device()
+    torch.manual_seed(20261925 + num_tokens)
+    num_experts = 256
+    topk = 8
+    correction_bias = torch.linspace(
+        -0.2, 0.2, steps=num_experts, device=device, dtype=torch.float32
+    )
+    probe_logits = torch.randn((num_experts,), device=device, dtype=torch.float32)
+
+    baseline = MUSA_OPS._try_tilelang_moe_fused_gate_musa(
+        probe_logits.view(1, num_experts),
+        correction_bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=None,
+        apply_routed_scaling_factor_on_output=False,
+    )
+    assert baseline is not None
+    baseline_weights, baseline_ids = baseline
+    torch.musa.synchronize()
+    expected_weights = baseline_weights[0].detach().clone()
+    expected_ids = baseline_ids[0].detach().clone()
+
+    gating_output = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    probe_positions = sorted({0, min(17, num_tokens - 1), num_tokens - 1})
+    for pos in probe_positions:
+        gating_output[pos].copy_(probe_logits)
+
+    result = MUSA_OPS._try_tilelang_moe_fused_gate_musa(
+        gating_output,
+        correction_bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=None,
+        apply_routed_scaling_factor_on_output=False,
+    )
+    assert result is not None
+    weights, ids = result
+    torch.musa.synchronize()
+    for pos in probe_positions:
+        torch.testing.assert_close(weights[pos].cpu(), expected_weights.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(ids[pos].cpu(), expected_ids.cpu(), rtol=0, atol=0)
 
 
 def test_biased_topk_tilelang_musa_miss_fails_closed_in_graph(monkeypatch) -> None:
