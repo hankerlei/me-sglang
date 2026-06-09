@@ -340,12 +340,7 @@ class NativeSparseAttnBackend(
             model_runner.server_args.nsa_prefill_backend
         )
         self.nsa_decode_impl: _NSA_IMPL_T = model_runner.server_args.nsa_decode_backend
-        self.flashmla_kv_use_local_q_heads = (
-            envs.SGLANG_OPT_DSV4_FLASHMLA_LOCAL_DECODE_Q.get()
-        )
-        if self.flashmla_kv_use_local_q_heads:
-            self.flashmla_kv_num_q_heads = self.num_q_heads
-        elif self.num_q_heads <= 64:
+        if self.num_q_heads <= 64:
             self.flashmla_kv_num_q_heads = 64
         elif self.num_q_heads <= 128:
             self.flashmla_kv_num_q_heads = 128
@@ -1787,10 +1782,7 @@ class NativeSparseAttnBackend(
         metadata: NSAMetadata,
         page_table_1,
     ) -> torch.Tensor:
-        if _is_musa:
-            from mate.flashmla import flash_mla_with_kvcache
-        else:
-            from sgl_kernel.flash_mla import flash_mla_with_kvcache
+        from sgl_kernel.flash_mla import flash_mla_with_kvcache
 
         cache_seqlens = metadata.nsa_cache_seqlens_int32
         assert metadata.flashmla_metadata is not None
@@ -1800,6 +1792,7 @@ class NativeSparseAttnBackend(
         num_q_heads = q_all.shape[2]
         target_q_heads = self.flashmla_kv_num_q_heads
         if target_q_heads != num_q_heads:
+            # Pad q heads to match FlashMLA decode supported head-count variants.
             q_input = q_all.new_zeros(
                 q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
             )
@@ -2285,10 +2278,7 @@ class NativeSparseAttnBackend(
         )
 
     def _compute_flashmla_metadata(self, cache_seqlens: torch.Tensor, seq_len_q: int):
-        if _is_musa:
-            from mate.flashmla import get_mla_metadata
-        else:
-            from sgl_kernel.flash_mla import get_mla_metadata
+        from sgl_kernel.flash_mla import get_mla_metadata
 
         num_heads_q = self.flashmla_kv_num_q_heads
 

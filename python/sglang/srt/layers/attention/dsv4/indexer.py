@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import logging
+import os
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
@@ -22,7 +22,6 @@ from sglang.srt.layers.attention.nsa.nsa_indexer import rotate_activation
 from sglang.srt.layers.attention.nsa.triton_kernel import act_quant
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import add_prefix, is_hip
 
@@ -35,7 +34,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-logger = logging.getLogger(__name__)
 
 if is_hip():
     FP8_DTYPE = torch.float8_e4m3fnuz
@@ -106,7 +104,7 @@ def topk_transform_512_pytorch_vectorized(
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
 
-    TOPK = out_page_indices.shape[1]
+    TOPK = 512
     batch_size = scores.shape[0]
     max_seq_len = scores.shape[1]
     device = scores.device
@@ -315,160 +313,6 @@ class C4IndexerBackendMixin:
         )
         return q_fp8, weights, c4_indexer_kv_cache
 
-    @staticmethod
-    def _gather_prefill_mqa_kv_from_paged_cache(
-        c4_indexer_kv_cache: torch.Tensor,
-        request_page_table: torch.Tensor,
-        request_c4_lens_cpu: List[int],
-        *,
-        block_kv: int = 64,
-        head_dim: int = 128,
-        head_dim_with_sf: int = 132,
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[int]]:
-        if c4_indexer_kv_cache.ndim != 2:
-            return None, None, []
-        if request_page_table.ndim != 2:
-            return None, None, []
-
-        page_bytes = block_kv * head_dim_with_sf
-        k_page_bytes = block_kv * head_dim
-        scale_page_bytes = block_kv * (head_dim_with_sf - head_dim)
-        if c4_indexer_kv_cache.shape[1] != page_bytes:
-            return None, None, []
-        if head_dim_with_sf - head_dim != 4:
-            return None, None, []
-
-        kv_parts = []
-        scale_parts = []
-        base_offsets: List[int] = []
-        total = 0
-        for req_id, c4_len in enumerate(request_c4_lens_cpu):
-            c4_len = int(c4_len)
-            base_offsets.append(total)
-            if c4_len <= 0:
-                continue
-            num_pages = triton.cdiv(c4_len, block_kv)
-            if num_pages > request_page_table.shape[1]:
-                return None, None, []
-
-            pages = request_page_table[req_id, :num_pages].to(torch.long)
-            packed = c4_indexer_kv_cache[pages]
-            k_bytes = packed[:, :k_page_bytes].reshape(num_pages * block_kv, head_dim)[
-                :c4_len
-            ]
-            scale_bytes = packed[
-                :, k_page_bytes : k_page_bytes + scale_page_bytes
-            ].reshape(num_pages * block_kv, 4)[:c4_len]
-            kv_parts.append(
-                k_bytes.contiguous().view(FP8_DTYPE).view(c4_len, head_dim)
-            )
-            scale_parts.append(scale_bytes.contiguous().view(torch.float32).view(c4_len))
-            total += c4_len
-
-        if total == 0 or not kv_parts:
-            return None, None, []
-        return torch.cat(kv_parts, dim=0), torch.cat(scale_parts, dim=0), base_offsets
-
-    def _try_prefill_fp8_mqa_logits(
-        self,
-        *,
-        q_fp8: torch.Tensor,
-        c4_indexer_kv_cache: torch.Tensor,
-        weights: torch.Tensor,
-        forward_batch: ForwardBatch,
-        indexer_metadata: PagedIndexerMetadata,
-    ) -> Optional[torch.Tensor]:
-        if not envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get():
-            return None
-        if forward_batch.forward_mode not in (
-            ForwardMode.EXTEND,
-            ForwardMode.SPLIT_PREFILL,
-        ):
-            return None
-        if forward_batch.hisparse_coordinator is not None or get_is_capture_mode():
-            return None
-        if q_fp8.device.type != "musa" or q_fp8.dtype != FP8_DTYPE:
-            return None
-        if q_fp8.ndim != 3 or q_fp8.shape[-1] != 128:
-            return None
-        if weights.shape != q_fp8.shape[:2]:
-            return None
-        if (
-            forward_batch.extend_seq_lens_cpu is None
-            or forward_batch.extend_start_loc is None
-            or forward_batch.seq_lens_cpu is None
-        ):
-            return None
-
-        extend_seq_lens_cpu = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        batch_size = len(extend_seq_lens_cpu)
-        if batch_size == 0:
-            return None
-        if batch_size > indexer_metadata.page_table.shape[0]:
-            return None
-        seq_lens_cpu = [
-            int(x) for x in forward_batch.seq_lens_cpu[:batch_size].tolist()
-        ]
-        request_c4_lens_cpu = [seq_len // 4 for seq_len in seq_lens_cpu]
-        max_local_c4_len = max(request_c4_lens_cpu, default=0)
-        if max_local_c4_len <= 0:
-            return None
-
-        request_rows = forward_batch.extend_start_loc[:batch_size].to(torch.long)
-        request_page_table = indexer_metadata.page_table[request_rows]
-        kv_fp8, kv_scale, base_offsets = self._gather_prefill_mqa_kv_from_paged_cache(
-            c4_indexer_kv_cache,
-            request_page_table,
-            request_c4_lens_cpu,
-        )
-        if kv_fp8 is None or kv_scale is None or not base_offsets:
-            return None
-
-        query_starts_cpu = [0]
-        for extend_len in extend_seq_lens_cpu:
-            query_starts_cpu.append(query_starts_cpu[-1] + extend_len)
-        if query_starts_cpu[-1] != q_fp8.shape[0]:
-            return None
-
-        c4_seq_lens = indexer_metadata.c4_seq_lens.view(-1).to(torch.int32)
-        ks = torch.empty((q_fp8.shape[0],), dtype=torch.int32, device=q_fp8.device)
-        ke = torch.empty_like(ks)
-        for req_id, base in enumerate(base_offsets):
-            start = query_starts_cpu[req_id]
-            end = query_starts_cpu[req_id + 1]
-            ks[start:end].fill_(int(base))
-            ke[start:end].copy_(c4_seq_lens[start:end] + int(base))
-
-        try:
-            import deep_gemm
-
-            logits = deep_gemm.fp8_mqa_logits(
-                q_fp8,
-                (kv_fp8, kv_scale),
-                weights,
-                ks,
-                ke,
-                clean_logits=False,
-                max_seqlen_k=max_local_c4_len,
-            )
-        except Exception as exc:
-            logger.debug(
-                "DSV4 prefill C4 indexer non-paged fp8_mqa_logits missed: %s",
-                exc,
-                exc_info=True,
-            )
-            return None
-
-        logger.debug(
-            "DSV4 prefill C4 indexer non-paged fp8_mqa_logits hit: "
-            "query_tokens=%s, batch_size=%s, compact_kv_tokens=%s, max_seqlen_k=%s",
-            q_fp8.shape[0],
-            batch_size,
-            kv_fp8.shape[0],
-            max_local_c4_len,
-        )
-        return logits
-
     def forward_c4_indexer(
         self,
         x: torch.Tensor,
@@ -524,49 +368,39 @@ class C4IndexerBackendMixin:
             )
 
         assert len(q_fp8.shape) == 3
+        q_fp8 = q_fp8.unsqueeze(1)
         assert len(c4_indexer_kv_cache.shape) == 2
-        assert len(weights.shape) == 3
-        weights = weights.squeeze(2)
-
-        logits = self._try_prefill_fp8_mqa_logits(
-            q_fp8=q_fp8,
-            c4_indexer_kv_cache=c4_indexer_kv_cache,
-            weights=weights,
-            forward_batch=forward_batch,
-            indexer_metadata=indexer_metadata,
-        )
-
         block_kv = 64
         num_heads_kv = 1
         head_dim_with_sf = 132
 
-        if logits is None:
-            q_fp8 = q_fp8.unsqueeze(1)
-            c4_indexer_kv_cache = c4_indexer_kv_cache.view(
-                c4_indexer_kv_cache.shape[0], block_kv, num_heads_kv, head_dim_with_sf
+        c4_indexer_kv_cache = c4_indexer_kv_cache.view(
+            c4_indexer_kv_cache.shape[0], block_kv, num_heads_kv, head_dim_with_sf
+        )
+        assert len(weights.shape) == 3
+        weights = weights.squeeze(2)
+        if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
+            from sglang.srt.layers.attention.dsv4.tilelang_kernel import (
+                tilelang_fp8_paged_mqa_logits as fn,
             )
-            if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
-                from sglang.srt.layers.attention.dsv4.tilelang_kernel import (
-                    tilelang_fp8_paged_mqa_logits as fn,
-                )
-            elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
-                fn = fp8_paged_mqa_logits_torch
-            else:
-                from deep_gemm import fp8_paged_mqa_logits as fn
+        elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
+            fn = fp8_paged_mqa_logits_torch
+        else:
+            from deep_gemm import fp8_paged_mqa_logits as fn
 
-            _c4sl = indexer_metadata.c4_seq_lens
-            if _c4sl.dim() == 1:
-                _c4sl = _c4sl.unsqueeze(-1)
-            logits = fn(
-                q_fp8,
-                c4_indexer_kv_cache,
-                weights,
-                _c4sl,
-                indexer_metadata.page_table,
-                indexer_metadata.deep_gemm_metadata,
-                indexer_metadata.max_c4_seq_len,
-                False,
-            )
+        _c4sl = indexer_metadata.c4_seq_lens
+        if _c4sl.dim() == 1:
+            _c4sl = _c4sl.unsqueeze(-1)
+        logits = fn(
+            q_fp8,
+            c4_indexer_kv_cache,
+            weights,
+            _c4sl,
+            indexer_metadata.page_table,
+            indexer_metadata.deep_gemm_metadata,
+            indexer_metadata.max_c4_seq_len,
+            False,
+        )
 
         assert indexer_metadata.page_table is core_metadata.page_table
         if self.debug_use_external_c4_sparse_indices:
@@ -579,6 +413,7 @@ class C4IndexerBackendMixin:
         hisparse_decode = (
             hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
         )
+
         raw_indices = None
         if capture_enabled:
             raw_indices = torch.empty_like(core_metadata.c4_sparse_page_indices)
@@ -635,7 +470,6 @@ class C4IndexerBackendMixin:
                         core_metadata.c4_sparse_page_indices
                     )
                 )
-
         if capture_enabled:
             compress_layer_id = token_to_kv_pool.layer_mapping[
                 c4_indexer.layer_id
@@ -695,7 +529,14 @@ class C4Indexer(nn.Module):
     def compute_q(self, q_lora: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if q.device.type == "musa" and self.head_dim == 128 and self.rope_head_dim == 64:
+        use_fused_rope_hadamard = (
+            os.environ.get("SGLANG_OPT_DSV4_MUSA_FUSED_ROPE_HADAMARD", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and q.device.type == "musa"
+            and self.head_dim == 128
+            and self.rope_head_dim == 64
+        )
+        if use_fused_rope_hadamard:
             from sglang.srt.hardware_backend.layers.deepseek_v4_musa.ops.norm_rope_ops import (
                 _try_tilelang_rope_hadamard_inplace_musa,
             )
@@ -708,7 +549,6 @@ class C4Indexer(nn.Module):
                     "DeepSeekV4 MUSA fused C4 indexer RoPE+Hadamard missed during graph capture; "
                     f"fallback is not graph-safe. Reason: {reason}"
                 )
-            logger.debug("DSV4 C4 indexer fused RoPE+Hadamard missed: %s", reason)
         fused_rope(
             q[..., -self.rope_head_dim :],
             None,
