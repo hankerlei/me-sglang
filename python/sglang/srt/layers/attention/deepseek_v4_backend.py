@@ -3,7 +3,6 @@ from __future__ import annotations
 import enum
 import functools
 import logging
-import os
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -41,10 +40,11 @@ from sglang.srt.layers.attention.dsv4.metadata_kernel import (
 from sglang.srt.layers.attention.dsv4.quant_k_cache import (
     quant_to_nope_fp8_rope_bf16_pack_triton,
 )
-from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillChunkCache
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+    SparsePrefillChunkCache,
+)
 from sglang.srt.layers.attention.nsa.utils import (
     is_nsa_prefill_cp_round_robin_split,
-    nsa_cp_round_robin_split_q_seqs_cpu,
 )
 from sglang.srt.layers.dp_attention import (
     get_attention_cp_rank,
@@ -53,7 +53,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import ceil_align, print_info_once
+from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -97,6 +97,7 @@ class DSV4AttnMetadata:
     cuda_int32_kwargs: dict
 
     seq_lens_casual: torch.Tensor
+    req_pool_indices_repeated: torch.Tensor
     positions_casual: torch.Tensor
 
     swa_page_indices: torch.Tensor
@@ -144,6 +145,7 @@ class DSV4AttnMetadata:
             copy_fields=[
                 "raw_out_loc",
                 "seq_lens_casual",
+                "req_pool_indices_repeated",
                 "positions_casual",
                 "c4_out_loc",
                 "c128_out_loc",
@@ -194,6 +196,7 @@ class DSV4AttnMetadata:
 
     _CP_REINDEX_FIELDS = [
         "seq_lens_casual",
+        "req_pool_indices_repeated",
         "positions_casual",
         "swa_page_indices",
         "swa_topk_lengths",
@@ -980,7 +983,6 @@ class DeepseekV4AttnBackend(
         compress_ratio: Literal[0, 4, 128],
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
-        current_compressed_kv: Optional[torch.Tensor] = None,
         **_,
     ) -> torch.Tensor:
         self._maybe_upgrade_forward_metadata()
@@ -1001,46 +1003,8 @@ class DeepseekV4AttnBackend(
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
 
-            q_heads = q.shape[2] if q.ndim == 4 else q.shape[1]
-            use_local_prefill_q_heads = (
-                envs.SGLANG_OPT_DSV4_FLASHMLA_LOCAL_PREFILL_Q.get()
-            )
-            force_c4_kvcache = (
-                compress_ratio == 4
-                and envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL_C4_KVCACHE.get()
-            )
-            num_reqs = forward_batch.seq_lens.shape[0]
-            use_sparse_prefill = (
+            if forward_batch.forward_mode.is_extend_without_speculative() and (
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
-                and not force_c4_kvcache
-                and compress_ratio in (0, 4, 128)
-                and (compress_ratio in (0, 128) or num_reqs == 1)
-                and q.ndim in (3, 4)
-                and (
-                    q_heads in (8, 16)
-                    if compress_ratio in (0, 128)
-                    else q_heads == 64
-                )
-                and (
-                    use_local_prefill_q_heads
-                    or compress_ratio == 4
-                    or q_heads == 64
-                )
-                and q.shape[-1] == self.head_dim_v
-                and (
-                    q.shape[0] % 4 == 0
-                    or (
-                        use_local_prefill_q_heads
-                        and compress_ratio in (0, 128)
-                        and q_heads in (8, 16)
-                    )
-                )
-            )
-            # C0/C128 local H8/H16 can enter sparse prefill; C0 pads each
-            # request to token-pack alignment before mate's internal dispatch.
-            if (
-                forward_batch.forward_mode.is_extend_without_speculative()
-                and use_sparse_prefill
             ):
                 return self._forward_prefill_sparse(
                     q=q,
@@ -1050,16 +1014,9 @@ class DeepseekV4AttnBackend(
                     token_to_kv_pool=token_to_kv_pool,
                     core_attn_metadata=core_attn_metadata,
                     attn_sink=attn_sink,
-                    current_swa_k=swa_k,
-                    current_compressed_kv=current_compressed_kv,
                 )
 
             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
-            pad_prefill_q_heads = (
-                not use_local_prefill_q_heads
-                and compress_ratio in (0, 128)
-                and q_heads < 64
-            )
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
             if compress_ratio == 4:
@@ -1107,11 +1064,6 @@ class DeepseekV4AttnBackend(
 
             if q.ndim == 3:
                 q = q.unsqueeze(1)
-            if pad_prefill_q_heads:
-                q_input = q.new_zeros((q.shape[0], q.shape[1], 64, q.shape[3]))
-                q_input[:, :, :q_heads, :] = q
-            else:
-                q_input = q
             if swa_page_indices.ndim == 2:
                 swa_page_indices = swa_page_indices.unsqueeze(1)
             if extra_indices is not None and extra_indices.ndim == 2:
@@ -1132,7 +1084,7 @@ class DeepseekV4AttnBackend(
             import flash_mla
 
             o = flash_mla.flash_mla_with_kvcache(
-                q=q_input,
+                q=q,
                 k_cache=swa_k_cache,
                 head_dim_v=self.head_dim_v,
                 block_table=None,
@@ -1149,8 +1101,6 @@ class DeepseekV4AttnBackend(
             )[0]
 
             o = o.squeeze(1)
-            if pad_prefill_q_heads:
-                o = o[:, :q_heads, :]
             return o
 
         raise NotImplementedError("ragged attention")
@@ -1164,8 +1114,6 @@ class DeepseekV4AttnBackend(
         token_to_kv_pool: DeepSeekV4TokenToKVPool,
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
-        current_swa_k: Optional[torch.Tensor] = None,
-        current_compressed_kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Unified prefill via flash_mla_sparse_fwd. Replaces the
         flash_mla_with_kvcache call on the extend path. Per request,
@@ -1175,80 +1123,45 @@ class DeepseekV4AttnBackend(
         indices. Chunk-invariant scaffolding lives in
         ``self.forward_metadata.sparse_prefill_cache``.
         """
-        import flash_mla
-
-        flash_mla_sparse_fwd = flash_mla.flash_mla_sparse_fwd
+        from flash_mla import flash_mla_sparse_fwd
 
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
         cache = self.forward_metadata.sparse_prefill_cache
         if cache is None:
-            query_positions = None
-            extend_seq_lens = forward_batch.extend_seq_lens.to(torch.int32)
-            req_pool_indices = forward_batch.req_pool_indices.to(torch.int32)
-            seq_lens = forward_batch.seq_lens.to(torch.int32)
-            if (
-                forward_batch.attn_cp_metadata is not None
-                and is_nsa_prefill_cp_round_robin_split()
-            ):
-                local_lens_cpu, bs_idx_cpu = nsa_cp_round_robin_split_q_seqs_cpu(
-                    forward_batch.extend_seq_lens_cpu
-                )
-                assert sum(local_lens_cpu) == q_flat.shape[0], (
-                    f"CP sparse prefill local lengths {local_lens_cpu} do not match "
-                    f"q tokens {q_flat.shape[0]}"
-                )
-                assert len(local_lens_cpu) == len(bs_idx_cpu)
-                extend_seq_lens = torch.tensor(
-                    local_lens_cpu, dtype=torch.int32, device=q_flat.device
-                )
-                bs_idx = torch.tensor(bs_idx_cpu, dtype=torch.long, device=q_flat.device)
-                req_pool_indices = req_pool_indices[bs_idx]
-                seq_lens = seq_lens[bs_idx]
-                query_positions = core_attn_metadata.positions_casual.to(torch.int32)
-                assert query_positions.shape[0] == q_flat.shape[0], (
-                    f"CP sparse prefill positions {query_positions.shape[0]} do not "
-                    f"match q tokens {q_flat.shape[0]}"
-                )
-
+            (
+                cache_seq_lens,
+                cache_seq_lens_casual,
+                cache_extend_seq_lens,
+                cache_req_pool_indices,
+            ) = self._build_sparse_prefill_cache_inputs(
+                q_flat=q_flat,
+                forward_batch=forward_batch,
+                core_attn_metadata=core_attn_metadata,
+            )
             cache = SparsePrefillChunkCache.build(
-                seq_lens=seq_lens,
-                extend_seq_lens=extend_seq_lens,
-                req_pool_indices=req_pool_indices,
+                seq_lens=cache_seq_lens,
+                seq_lens_casual=cache_seq_lens_casual,
+                extend_seq_lens=cache_extend_seq_lens,
+                req_pool_indices=cache_req_pool_indices,
                 req_to_token=self.req_to_token,
                 full_to_swa=token_to_kv_pool.full_to_swa_index_mapping,
                 swa_window_size=SWA_WINDOW,
                 swa_page_size=token_to_kv_pool.swa_window_size,
                 num_qo_tokens=q_flat.shape[0],
-                query_positions=query_positions,
-                c0_token_pack=8 if q_flat.shape[1] == 8 else None,
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
-        q_input = q_flat
-        output_indices = None
         compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            if cache.c0_pack_workspace is not None:
-                workspace = cache.c0_pack_workspace
-                combined_indices = cache.c0_pack_indices
-                combined_lens = cache.c0_pack_lens
-                if cache.c0_pack_real_output_indices is not None:
-                    output_indices = cache.c0_pack_real_output_indices
-                    q_input = q_flat.new_zeros(
-                        (workspace.shape[0], q_flat.shape[1], q_flat.shape[2])
-                    )
-                    q_input[output_indices] = q_flat
-            else:
-                workspace = cache.c0_workspace
-                combined_indices = cache.c0_combined_indices
-                combined_lens = cache.c0_combined_lens
+            workspace = cache.c0_workspace
+            combined_indices = cache.c0_combined_indices
+            combined_lens = cache.c0_combined_lens
             swa_slice = workspace
-            n_compressed = 0
         else:
             extra_page_size = {
                 4: token_to_kv_pool.page_size // 4,
@@ -1272,7 +1185,6 @@ class DeepseekV4AttnBackend(
                 workspace = cache.c4_workspace
                 combined_indices, combined_lens = cache.combine_c4_layer(
                     c4_sparse_raw_indices=core_attn_metadata.c4_sparse_raw_indices,
-                    c4_sparse_page_indices=core_attn_metadata.c4_sparse_page_indices,
                 )
             n_compressed = flat_token_ids.shape[0]
             compressed_slice = workspace[:n_compressed]
@@ -1287,16 +1199,14 @@ class DeepseekV4AttnBackend(
             )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.c0_pack_swa_token_ids
-            if compress_ratio == 0 and cache.c0_pack_swa_token_ids is not None
-            else cache.swa_token_ids,
+            cache.swa_token_ids,
             page_size=cache.swa_page_size,
             out=swa_slice,
         )
         kv = workspace
 
         o, _, _ = flash_mla_sparse_fwd(
-            q=q_input,
+            q=q_flat,
             kv=kv,
             indices=combined_indices.unsqueeze(1),
             sm_scale=self.softmax_scale,
@@ -1304,9 +1214,86 @@ class DeepseekV4AttnBackend(
             attn_sink=attn_sink,
             topk_length=combined_lens,
         )
-        if output_indices is not None:
-            o = o.index_select(0, output_indices)
         return o
+
+    def _build_sparse_prefill_cache_inputs(
+        self,
+        q_flat: torch.Tensor,
+        forward_batch: ForwardBatch,
+        core_attn_metadata: DSV4AttnMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        seq_lens_casual = core_attn_metadata.seq_lens_casual.to(torch.int32)
+        assert seq_lens_casual.shape == (q_flat.shape[0],), (
+            f"sparse prefill expects local metadata for q: "
+            f"{seq_lens_casual.shape=} {q_flat.shape=}"
+        )
+
+        global_num_q = sum(forward_batch.extend_seq_lens_cpu)
+        is_round_robin_cp_local = (
+            forward_batch.forward_mode.is_context_parallel_extend()
+            and is_nsa_prefill_cp_round_robin_split()
+            and seq_lens_casual.numel() != global_num_q
+        )
+        if is_round_robin_cp_local:
+            req_pool_indices_repeated = (
+                core_attn_metadata.req_pool_indices_repeated.to(torch.int32)
+            )
+            assert req_pool_indices_repeated.shape == (q_flat.shape[0],), (
+                f"sparse prefill expects local request metadata for q: "
+                f"{req_pool_indices_repeated.shape=} {q_flat.shape=}"
+            )
+            query_start_loc = self._build_local_sparse_query_start_loc(
+                seq_lens_casual=seq_lens_casual,
+                req_pool_indices_repeated=req_pool_indices_repeated,
+            )
+            assert int(query_start_loc[-1].item()) == q_flat.shape[0], (
+                "round-robin CP sparse prefill local q length mismatch: "
+                f"{int(query_start_loc[-1].item())=} {q_flat.shape[0]=}"
+            )
+            local_extend_seq_lens = (query_start_loc[1:] - query_start_loc[:-1]).to(
+                torch.int32
+            )
+            req_pool_indices = req_pool_indices_repeated[query_start_loc[:-1].long()]
+            seq_lens = seq_lens_casual[(query_start_loc[1:] - 1).long()]
+            return (
+                seq_lens,
+                seq_lens_casual,
+                local_extend_seq_lens,
+                req_pool_indices,
+            )
+
+        return (
+            forward_batch.seq_lens.to(torch.int32),
+            seq_lens_casual,
+            forward_batch.extend_seq_lens.to(torch.int32),
+            forward_batch.req_pool_indices.to(torch.int32),
+        )
+
+    def _build_local_sparse_query_start_loc(
+        self,
+        seq_lens_casual: torch.Tensor,
+        req_pool_indices_repeated: torch.Tensor,
+    ) -> torch.Tensor:
+        num_q = seq_lens_casual.shape[0]
+        device = seq_lens_casual.device
+        if num_q == 0:
+            return torch.zeros(1, dtype=torch.int32, device=device)
+
+        same_req = req_pool_indices_repeated[1:] == req_pool_indices_repeated[:-1]
+        # CP round-robin reindex keeps each local request monotonic in global
+        # position. Padding rows carry a sentinel visible length and are split
+        # into separate local groups so they do not widen a real request range.
+        monotonic = seq_lens_casual[1:] > seq_lens_casual[:-1]
+        new_group = torch.empty(num_q, dtype=torch.bool, device=device)
+        new_group[0] = True
+        new_group[1:] = ~(same_req & monotonic)
+        starts = torch.nonzero(new_group, as_tuple=False).flatten().to(torch.int32)
+        query_start_loc = torch.empty(
+            starts.shape[0] + 1, dtype=torch.int32, device=device
+        )
+        query_start_loc[:-1] = starts
+        query_start_loc[-1] = num_q
+        return query_start_loc
 
     def expand_prefill_casually(
         self,
@@ -1393,6 +1380,7 @@ class DeepseekV4AttnBackend(
             page_size=self.page_size,
             raw_out_loc=out_loc,
             seq_lens_casual=seq_lens_casual,
+            req_pool_indices_repeated=req_pool_indices_repeated,
             cuda_int32_kwargs=self.cuda_int32_kwargs,
             positions_casual=raw_positions,
             page_table=page_table,

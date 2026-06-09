@@ -72,7 +72,6 @@ def dequantize_k_cache_paged(
         buf_uint8,
         page_table_1_flattened,
         out.stride(0),
-        NUM_PAGES=quant_k_cache_u8.shape[0],
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
         DIM_NOPE=DIM_NOPE,
@@ -94,7 +93,6 @@ def _dequantize_k_cache_paged_kernel(
     buf_uint8_ptr,
     page_table_ptr,
     output_stride_0,
-    NUM_PAGES: tl.constexpr,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DIM_NOPE: tl.constexpr,
@@ -109,10 +107,8 @@ def _dequantize_k_cache_paged_kernel(
     # NUM_SCALE_TILES nope tiles + rope tail via tl.static_range.
     token_id = tl.program_id(0)
     loc = tl.load(page_table_ptr + token_id).to(tl.int64)
-    valid = (loc >= 0) & (loc < NUM_PAGES * PAGE_SIZE)
-    safe_loc = tl.where(valid, loc, 0)
-    page_idx = safe_loc // PAGE_SIZE
-    in_page = safe_loc % PAGE_SIZE
+    page_idx = loc // PAGE_SIZE
+    in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
     token_data_base = page_byte_base + in_page * NOPE_ROPE_BYTES
     token_scale_base = (
@@ -123,24 +119,18 @@ def _dequantize_k_cache_paged_kernel(
     nope_offs = tl.arange(0, TILE_SIZE)
     for tile_id in tl.static_range(NUM_SCALE_TILES):
         fp8_off = token_data_base + tile_id * TILE_SIZE + nope_offs
-        fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=valid, other=0.0).to(tl.float32)
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off).to(tl.float32)
 
-        scale_u8 = tl.load(
-            buf_uint8_ptr + token_scale_base + tile_id,
-            mask=valid,
-            other=127,
-        ).to(tl.int32)
+        scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + tile_id).to(tl.int32)
         scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
 
         out_off = out_row_base + tile_id * TILE_SIZE + nope_offs
-        out_vals = tl.where(valid, fp8_vals * scale_pow2, 0.0)
         tl.store(
             output_ptr + out_off,
-            out_vals.to(output_ptr.dtype.element_ty),
+            (fp8_vals * scale_pow2).to(output_ptr.dtype.element_ty),
         )
 
     rope_offs = tl.arange(0, DIM_ROPE)
     bf16_off = (token_data_base + DIM_NOPE) // 2 + rope_offs
-    rope_data = tl.load(buf_bf16_ptr + bf16_off, mask=valid, other=0.0)
-    rope_data = tl.where(valid, rope_data, 0.0)
+    rope_data = tl.load(buf_bf16_ptr + bf16_off)
     tl.store(output_ptr + out_row_base + DIM_NOPE + rope_offs, rope_data)
