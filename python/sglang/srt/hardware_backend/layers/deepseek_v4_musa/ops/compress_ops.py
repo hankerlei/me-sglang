@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from ..kernels.compress_kernels import _tilelang_compress_forward_ratio128_decode_flat_kernel, _tilelang_compress_forward_ratio128_decode_flat_parallel_kernel, _tilelang_compress_forward_ratio128_decode_kernel, _tilelang_compress_forward_ratio128_decode_parallel_kernel, _tilelang_compress_forward_ratio4_decode_flat_kernel, _tilelang_compress_forward_ratio4_decode_kernel, _tilelang_compress_forward_ratio4_decode_page_kernel, _tilelang_compress_prefill_zero_kernel, _tilelang_compress_ratio128_prefill_reduce_kernel, _tilelang_compress_ratio128_prefill_reduce_parallel_kernel, _tilelang_compress_ratio128_prefill_write_kernel, _tilelang_compress_ratio128_prefill_write_vec4_kernel, _tilelang_compress_ratio4_prefill_flat_reduce_kernel, _tilelang_compress_ratio4_prefill_flat_write_kernel, _tilelang_compress_ratio4_prefill_flat_write_vec4_kernel, _tilelang_compress_ratio4_prefill_page_reduce_kernel, _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel, _tilelang_compress_ratio4_prefill_page_write_kernel, _tilelang_compress_ratio4_prefill_page_write_vec4_kernel, _tilelang_compress_ratio4_prefill_reduce_kernel, _tilelang_compress_ratio4_prefill_write_kernel, _tilelang_compress_ratio4_prefill_write_vec4_kernel
+from ..kernels.compress_musa_jit import try_c4_page_prefill_musa_jit
 from .ops_common import _debug_musa_allow_torch_fallback, _debug_musa_torch_fallback, _has_musa_tensor, _is_musa_tensor, _musa_graph_capture_enabled
 
 _MetadataPlan = Union[torch.Tensor, tuple[int, torch.Tensor], object]
@@ -48,6 +49,12 @@ def _compress_vector_write_min_rows() -> int:
         return max(0, int(value))
     except ValueError:
         return 16
+
+def _compress_c4_prefill_musa_jit_enabled() -> bool:
+    return os.environ.get("SGLANG_DEEPSEEK_V4_MUSA_COMPRESS_C4_PREFILL_MUSA_JIT_REDUCE", "1") != "0"
+
+def _compress_raise_prefill_miss() -> bool:
+    return os.environ.get("SGLANG_DEEPSEEK_V4_MUSA_COMPRESS_RAISE_PREFILL_MISS") == "1"
 
 def _compress_c128_parallel_reduce_enabled() -> bool:
     return os.environ.get("SGLANG_DEEPSEEK_V4_MUSA_COMPRESS_C128_PARALLEL_REDUCE") == "1"
@@ -495,6 +502,12 @@ def _prefill_plan_rows(plan: torch.Tensor) -> torch.Tensor:
         return plan.view(torch.int32).reshape(plan.shape[0], 4)
     return plan.contiguous().view(torch.int32).reshape(-1, 4)
 
+def _prefill_plan_summary(name: str, plan: torch.Tensor, compatible: bool) -> str:
+    return (
+        f"{name}:dtype={plan.dtype},shape={tuple(plan.shape)},stride={tuple(plan.stride())},"
+        f"offset={int(plan.storage_offset())},contig={plan.is_contiguous()},i32_compatible={compatible}"
+    )
+
 def _try_tilelang_compress_forward_ratio4_prefill_musa(
     kv_score_buffer: torch.Tensor,
     kv_score_input: torch.Tensor,
@@ -531,7 +544,15 @@ def _try_tilelang_compress_forward_ratio4_prefill_musa(
         return False
     if paged and not extra_data.is_contiguous():
         return False
-    if not _is_prefill_plan_int32_view_compatible(compress_plan) or not _is_prefill_plan_int32_view_compatible(write_plan):
+    compress_plan_i32_compatible = _is_prefill_plan_int32_view_compatible(compress_plan)
+    write_plan_i32_compatible = _is_prefill_plan_int32_view_compatible(write_plan)
+    if not compress_plan_i32_compatible or not write_plan_i32_compatible:
+        if paged and _compress_c4_prefill_musa_jit_enabled() and _compress_raise_prefill_miss():
+            raise RuntimeError(
+                "C4 prefill MUSA JIT not entered: unsupported prefill plan layout; "
+                f"{_prefill_plan_summary('compress_plan', compress_plan, compress_plan_i32_compatible)}; "
+                f"{_prefill_plan_summary('write_plan', write_plan, write_plan_i32_compatible)}"
+            )
         return False
     if paged:
         if kv_score_buffer.dim() != 3 or kv_score_buffer.shape[1:] != (4, head_dim * 4):
@@ -570,6 +591,22 @@ def _try_tilelang_compress_forward_ratio4_prefill_musa(
         else:
             out.zero_()
         if paged:
+            if _compress_c4_prefill_musa_jit_enabled():
+                ok, reason = try_c4_page_prefill_musa_jit(
+                    kv_score_buffer_view,
+                    kv_score_input,
+                    ape,
+                    indices,
+                    extra_data,
+                    compress_rows,
+                    write_rows,
+                    out,
+                    head_dim,
+                )
+                if ok:
+                    return True
+                if _compress_raise_prefill_miss():
+                    raise RuntimeError(f"C4 prefill MUSA JIT miss: {reason}")
             if compress_rows.shape[0] != 0:
                 reduce_kernel_factory = (
                     _tilelang_compress_ratio4_prefill_page_reduce_cached_kernel

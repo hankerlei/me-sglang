@@ -103,6 +103,8 @@ def hc_head_linear_tilelang(
         )
     if hc_mult > 32:
         raise ValueError(f"hc_head_linear_tilelang supports hc_mult <= 32, got {hc_mult}")
+    if num_tokens == 0:
+        return torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=x.device)
 
     split_k = _get_split_k(hidden_size, num_tokens, config)
     token_block = _get_token_block(config)
@@ -179,6 +181,8 @@ def hc_head_tilelang(
         )
     num_tokens, hc_mult, hidden_size = residual.shape
     weight_hc_mult, flat_hidden = weight.shape
+    if num_tokens == 0:
+        return torch.empty(num_tokens, hidden_size, dtype=residual.dtype, device=residual.device)
     if weight_hc_mult != hc_mult or flat_hidden != hc_mult * hidden_size:
         raise ValueError(
             "hc_head_tilelang shape mismatch: "
