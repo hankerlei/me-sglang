@@ -118,6 +118,31 @@ def _maybe_tilelang_rmsnorm(
     return weighted_rmsnorm_musa(x, norm.weight, norm.variance_epsilon, tag=tag)
 
 
+def _try_musa_fused_q_rmsnorm_rope(
+    q: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: Optional[torch.Tensor],
+) -> bool:
+    if positions is None:
+        return False
+    try:
+        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+            fused_q_rmsnorm_rope_inplace_musa,
+        )
+
+        fused_q_rmsnorm_rope_inplace_musa(q, eps, freqs_cis, positions)
+        return True
+    except Exception as exc:
+        if _env_flag("SGLANG_DEBUG_MUSA_FUSED_Q_RMSNORM_ROPE_GUARD"):
+            print(
+                "DeepSeekV4 MUSA fused_q_rmsnorm_rope model dispatch failed: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        return False
+
+
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import (
         DeepseekV4AttnBackend,
@@ -379,18 +404,21 @@ class MQALayer(nn.Module):
     ) -> torch.Tensor:
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if self.use_jit_norm:
-            q = rmsnorm_self(q, self.eps)
-        else:
-            q = rms_normalize_triton(q, self.eps)
-        if positions is not None:
-            fused_rope(
-                q[..., -self.qk_rope_head_dim :],
-                None,
-                self.freqs_cis,
-                positions=positions,
-            )
-        else:
+        if not _try_musa_fused_q_rmsnorm_rope(q, self.eps, self.freqs_cis, positions):
+            if self.use_jit_norm:
+                q = rmsnorm_self(q, self.eps)
+            else:
+                q = rms_normalize_triton(q, self.eps)
+            if positions is not None:
+                fused_rope(
+                    q[..., -self.qk_rope_head_dim :],
+                    None,
+                    self.freqs_cis,
+                    positions=positions,
+                )
+            else:
+                apply_rotary_emb_triton(q[..., -self.qk_rope_head_dim :], self.freqs_cis)
+        elif positions is None:
             apply_rotary_emb_triton(q[..., -self.qk_rope_head_dim :], self.freqs_cis)
         return q
 
@@ -504,19 +532,29 @@ class MQALayer(nn.Module):
         q_lora = q
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if self.use_jit_norm:
-            q = rmsnorm_self(q, self.eps)
-        else:
-            q = rms_normalize_triton(q, self.eps)
+        q_rope_done = _try_musa_fused_q_rmsnorm_rope(q, self.eps, self.freqs_cis, positions)
+        if not q_rope_done:
+            if self.use_jit_norm:
+                q = rmsnorm_self(q, self.eps)
+            else:
+                q = rms_normalize_triton(q, self.eps)
 
         kv = _maybe_tilelang_rmsnorm(kv, self.kv_norm, f"layer{self.layer_id}.kv_norm_prepare")
 
-        fused_rope(
-            q[..., -self.qk_rope_head_dim :],
-            kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
-            self.freqs_cis,
-            positions=positions,
-        )
+        if q_rope_done:
+            fused_rope(
+                kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
+                None,
+                self.freqs_cis,
+                positions=positions,
+            )
+        else:
+            fused_rope(
+                q[..., -self.qk_rope_head_dim :],
+                kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
+                self.freqs_cis,
+                positions=positions,
+            )
 
         if self.nsa_enable_prefill_cp and nsa_use_prefill_cp(forward_batch):
             kv = cp_all_gather_rerange_output(

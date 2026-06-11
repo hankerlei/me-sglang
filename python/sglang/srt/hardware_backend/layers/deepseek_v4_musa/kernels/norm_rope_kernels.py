@@ -2289,6 +2289,95 @@ def _tilelang_fused_norm_rope_inplace_kernel(
 
     return fused_norm_rope_inplace_kernel
 
+
+@lru_cache(maxsize=None)
+def _tilelang_fused_q_rmsnorm_rope_inplace_kernel(
+    num_heads: int,
+    positions_dtype: str,
+    threads: int = 128,
+):
+    import tilelang
+    import tilelang.language as T
+
+    num_tokens = T.dynamic("num_tokens")
+    num_freq_positions = T.dynamic("num_freq_positions")
+    hidden_size = 512
+    rope_dim = 64
+    half_dim = rope_dim // 2
+    nope_dim = hidden_size - rope_dim
+    tl_positions_dtype = T.int32 if positions_dtype.lower().strip() == "int32" else T.int64
+    positions_stride = T.dynamic("positions_stride")
+    freqs_pos_stride = T.dynamic("freqs_pos_stride")
+    freqs_pair_stride = T.dynamic("freqs_pair_stride")
+    freqs_component_stride = T.dynamic("freqs_component_stride")
+    warps_per_cta = threads // 32
+
+    @_tilelang_jit(
+        tilelang,
+        f"dsv4_fused_q_rmsnorm_rope_h512_r64_n{num_heads}_{positions_dtype}_dynstride_t{threads}",
+    )
+    def fused_q_rmsnorm_rope_inplace_kernel(
+        q: T.Tensor[(num_tokens, num_heads, hidden_size), T.bfloat16],
+        freqs_real_imag: T.StridedTensor[
+            (num_freq_positions, half_dim, 2),
+            (freqs_pos_stride, freqs_pair_stride, freqs_component_stride),
+            T.float32,
+        ],
+        positions: T.StridedTensor[(num_tokens,), (positions_stride,), tl_positions_dtype],
+        eps: T.float32,
+    ):
+        with T.Kernel(T.ceildiv(num_tokens * num_heads, warps_per_cta), threads=threads) as block_id:
+            tx = T.get_thread_binding()
+            lane = tx % 32
+            warp = tx // 32
+            row_id = block_id * warps_per_cta + warp
+            token_id = row_id // num_heads
+            head_id = row_id % num_heads
+            partial_sumsq = T.alloc_local((1,), T.float32)
+            rrms = T.alloc_local((1,), T.float32)
+
+            if row_id < num_tokens * num_heads:
+                partial_sumsq[0] = 0.0
+                for tile in T.unroll(4):
+                    for vec in T.vectorized(4):
+                        col = (tile * 4 + vec) * 32 + lane
+                        value = T.cast(q[token_id, head_id, col], T.float32)
+                        partial_sumsq[0] += value * value
+
+                partial_sumsq[0] = T.warp_reduce_sum(partial_sumsq[0])
+                rrms[0] = T.rsqrt(partial_sumsq[0] / float(hidden_size) + eps)
+
+                for tile in T.unroll(3):
+                    for vec in T.vectorized(4):
+                        col = (tile * 4 + vec) * 32 + lane
+                        value = T.cast(q[token_id, head_id, col], T.float32) * rrms[0]
+                        q[token_id, head_id, col] = T.cast(value, T.bfloat16)
+                for i in T.unroll(2):
+                    col = (12 + i) * 32 + lane
+                    value = T.cast(q[token_id, head_id, col], T.float32) * rrms[0]
+                    q[token_id, head_id, col] = T.cast(value, T.bfloat16)
+
+                pos = positions[token_id]
+                if lane < half_dim:
+                    pair_idx = lane
+                    even_col = nope_dim + pair_idx * 2
+                    odd_col = even_col + 1
+                    even_norm = T.cast(
+                        T.cast(T.cast(q[token_id, head_id, even_col], T.float32) * rrms[0], T.bfloat16),
+                        T.float32,
+                    )
+                    odd_norm = T.cast(
+                        T.cast(T.cast(q[token_id, head_id, odd_col], T.float32) * rrms[0], T.bfloat16),
+                        T.float32,
+                    )
+                    c = freqs_real_imag[pos, pair_idx, 0]
+                    s = freqs_real_imag[pos, pair_idx, 1]
+                    q[token_id, head_id, even_col] = T.cast(even_norm * c - odd_norm * s, T.bfloat16)
+                    q[token_id, head_id, odd_col] = T.cast(even_norm * s + odd_norm * c, T.bfloat16)
+
+    return fused_q_rmsnorm_rope_inplace_kernel
+
+
 @lru_cache(maxsize=None)
 def _tilelang_compress_fused_norm_rope_inplace_kernel(
     hidden_size: int,
@@ -2535,6 +2624,7 @@ __all__ = [
     '_tilelang_rope_inplace_kernel',
     '_tilelang_rope_inplace_flat_kernel',
     '_tilelang_fused_norm_rope_inplace_kernel',
+    '_tilelang_fused_q_rmsnorm_rope_inplace_kernel',
     '_tilelang_compress_fused_norm_rope_inplace_kernel',
     '_tilelang_compress_fused_norm_rope_prefill_inplace_kernel',
 ]

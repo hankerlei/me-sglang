@@ -941,6 +941,25 @@ class DeepseekV4AttnBackend(
         self, layer_id: int, swa_k: torch.Tensor, forward_batch: ForwardBatch
     ) -> None:
         raw_loc = forward_batch.out_cache_loc
+        if (
+            raw_loc is not None
+            and forward_batch.attn_cp_metadata is not None
+            and is_nsa_prefill_cp_round_robin_split()
+        ):
+            cp_rank = get_attention_cp_rank()
+            cp_size = get_attention_cp_size()
+            if raw_loc.shape[0] != swa_k.shape[0]:
+                local_loc = raw_loc[cp_rank::cp_size].contiguous()
+                if local_loc.shape[0] != swa_k.shape[0]:
+                    raise RuntimeError(
+                        "DSV4 CP cache store loc mismatch: "
+                        f"layer_id={layer_id}, cp_rank={cp_rank}, cp_size={cp_size}, "
+                        f"swa_k_shape={tuple(swa_k.shape)}, "
+                        f"raw_loc_shape={tuple(raw_loc.shape)}, "
+                        f"cp_local_loc_shape={tuple(local_loc.shape)}, "
+                        f"raw_loc_dtype={raw_loc.dtype}, raw_loc_stride={tuple(raw_loc.stride())}"
+                    )
+                raw_loc = local_loc
         if envs.SGLANG_OPT_USE_FUSED_STORE_CACHE.get():
             self.token_to_kv_pool.set_swa_key_buffer_radix_fused(
                 layer_id=layer_id,

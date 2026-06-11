@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from ..kernels.norm_rope_kernels import (
     _tilelang_compress_fused_norm_rope_inplace_kernel,
     _tilelang_compress_fused_norm_rope_prefill_inplace_kernel,
+    _tilelang_fused_q_rmsnorm_rope_inplace_kernel,
     _tilelang_fused_norm_rope_inplace_kernel,
     _tilelang_hadamard128_inplace_kernel,
     _tilelang_neox_rope_hadamard_inplace_kernel_fast,
@@ -1213,6 +1214,77 @@ def _try_tilelang_fused_norm_rope_inplace_musa(
         return fail(f"kernel exception {type(exc).__name__}: {exc}")
     return True, None
 
+
+def _try_tilelang_fused_q_rmsnorm_rope_inplace_musa(
+    q: torch.Tensor,
+    eps: float,
+    freq_cis: torch.Tensor,
+    positions: torch.Tensor,
+) -> tuple[bool, str | None]:
+    debug_guard = os.environ.get("SGLANG_DEBUG_MUSA_FUSED_Q_RMSNORM_ROPE_GUARD") == "1"
+
+    def fail(reason: str) -> tuple[bool, str]:
+        message = (
+            f"{reason}; "
+            f"q=device:{q.device},dtype:{q.dtype},shape:{tuple(q.shape)},stride:{q.stride()},contiguous:{q.is_contiguous()}; "
+            f"freq_cis=device:{freq_cis.device},dtype:{freq_cis.dtype},shape:{tuple(freq_cis.shape)},stride:{freq_cis.stride()},contiguous:{freq_cis.is_contiguous()}; "
+            f"positions=device:{positions.device},dtype:{positions.dtype},shape:{tuple(positions.shape)},stride:{positions.stride()},contiguous:{positions.is_contiguous()}"
+        )
+        if debug_guard:
+            print(
+                "DeepSeekV4 MUSA fused_q_rmsnorm_rope TileLang guard failed: "
+                f"{message}",
+                flush=True,
+            )
+        return False, message
+
+    if q.device.type != "musa" or q.dtype != torch.bfloat16:
+        return fail("q device/dtype")
+    if q.dim() != 3 or q.shape[-1] != 512:
+        return fail("q shape")
+    if q.stride(-1) != 1 or not q.is_contiguous():
+        return fail("q contiguity")
+    if freq_cis.device != q.device or freq_cis.dtype != torch.complex64:
+        return fail("freq_cis device/dtype")
+    if freq_cis.dim() != 2 or freq_cis.shape[-1] != 32:
+        return fail("freq_cis shape")
+    if positions.device != q.device or positions.dtype not in (torch.int32, torch.int64):
+        return fail("positions device/dtype")
+    if positions.dim() != 1 or positions.shape[0] != q.shape[0] or not positions.is_contiguous():
+        return fail("positions shape/contiguity")
+
+    positions_dtype = "int32" if positions.dtype == torch.int32 else "int64"
+    try:
+        kernel = _tilelang_fused_q_rmsnorm_rope_inplace_kernel(
+            int(q.shape[1]),
+            positions_dtype,
+        )
+        kernel(q, _view_as_real_freqs(freq_cis), positions, float(eps))
+    except Exception as exc:
+        return fail(f"kernel exception {type(exc).__name__}: {exc}")
+    return True, None
+
+
+def fused_q_rmsnorm_rope_inplace_musa(
+    q: torch.Tensor,
+    eps: float,
+    freq_cis: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    ok, reason = _try_tilelang_fused_q_rmsnorm_rope_inplace_musa(q, eps, freq_cis, positions)
+    if ok:
+        return q
+    if q.device.type == "musa":
+        raise NotImplementedError(
+            "DeepSeekV4 MUSA fused_q_rmsnorm_rope_inplace_musa TileLang path unsupported or failed; "
+            f"no torch fallback on MUSA. Reason: {reason}"
+        )
+
+    q.copy_(rmsnorm_self_musa(q, eps))
+    fused_rope_musa(q[..., -64:], None, freq_cis, positions)
+    return q
+
+
 def fused_norm_rope_inplace_musa(
     kv: torch.Tensor,
     weight: torch.Tensor,
@@ -1434,6 +1506,8 @@ __all__ = [
     '_apply_rope_inplace_real_imag',
     '_try_tilelang_fused_norm_rope_inplace_musa',
     'fused_norm_rope_inplace_musa',
+    '_try_tilelang_fused_q_rmsnorm_rope_inplace_musa',
+    'fused_q_rmsnorm_rope_inplace_musa',
     '_try_tilelang_compress_fused_norm_rope_inplace_musa',
     '_compress_fused_norm_rope_inplace_reference',
     'compress_fused_norm_rope_inplace_musa',

@@ -37,13 +37,8 @@ def _flashmla_auto_decode_fp32_impl(page_size: int) -> str:
     return "decode_x4_fp32"
 
 
-def _flashmla_trace_dispatch_enabled() -> bool:
-    return os.environ.get("SGLANG_DEEPSEEK_V4_MUSA_FLASHMLA_TRACE_DISPATCH") == "1"
-
-
 def _flashmla_trace_dispatch(message: str) -> None:
-    if _flashmla_trace_dispatch_enabled():
-        print(f"FLASHMLA_DISPATCH {message}", flush=True)
+    return
 
 
 def _flashmla_debug_sync(label: str) -> None:
@@ -454,18 +449,8 @@ def _tilelang_pack_store_flashmla_cache_musa(
             if input_dtype == "float32"
             else _flashmla_auto_decode_impl()
         )
-        if _flashmla_trace_dispatch_enabled():
-            _flashmla_trace_dispatch(
-                f"path=decode_auto impl={decode_impl} "
-                f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
-            )
         run_decode_impl(decode_impl)
         return True
-    if _flashmla_trace_dispatch_enabled():
-        _flashmla_trace_dispatch(
-            f"path=decode_auto_skip reasons={decode_reasons} "
-            f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
-        )
     prefill_tokens_per_cta = _FLASHMLA_PREFILL_SUBWARP16_TOKENS_PER_CTA
     use_prefill_subwarp16 = (
         pack_impl == "auto"
@@ -475,18 +460,9 @@ def _tilelang_pack_store_flashmla_cache_musa(
         and input_dtype in {"bfloat16", "float32"}
     )
     if use_prefill_subwarp16:
-        use_tile_parallel = input_dtype in {"bfloat16", "float32"}
-        prefill_compile_profile = "dsa_full"
-        if _flashmla_trace_dispatch_enabled():
-            path = (
-                f"prefill_tile_parallel_x{_FLASHMLA_PREFILL_TILE_PARALLEL_TOKENS_PER_CTA}"
-                if use_tile_parallel
-                else f"prefill_subwarp16_x{prefill_tokens_per_cta}"
-            )
-            _flashmla_trace_dispatch(
-                f"path={path} compile_profile={prefill_compile_profile} "
-                f"{_flashmla_dispatch_context(input, cache, indices, page_size, input_dtype, pack_impl)}"
-            )
+        use_swa_subwarp16_ls = input_dtype == "bfloat16" and page_size == 256
+        use_tile_parallel = not use_swa_subwarp16_ls
+        prefill_compile_profile = "ls" if use_swa_subwarp16_ls else "dsa_full"
         if use_tile_parallel:
             # The 128-bit RoPE store candidate is kept for direct experiments,
             # but do not auto-dispatch it until it beats the scalar RoPE path
@@ -521,11 +497,7 @@ def _tilelang_pack_store_flashmla_cache_musa(
             )
             _flashmla_debug_sync("flashmla_prefill_tile_parallel" if use_tile_parallel else "flashmla_prefill_subwarp16")
             return True
-        except Exception as exc:
-            if _flashmla_trace_dispatch_enabled():
-                _flashmla_trace_dispatch(
-                    f"prefill_subwarp16_fallback reason={type(exc).__name__}: {exc}"
-                )
+        except Exception:
             pass
     _flashmla_trace_dispatch(
         "flashmla_pack_auto_no_supported_tilelang_path "
