@@ -788,11 +788,20 @@ class EagleDraftInput(SpecInput, EagleDraftInputV2Mixin):
         self.hidden_states = torch.cat(
             [self.hidden_states, spec_info.hidden_states], axis=0
         )
-        self.bonus_tokens = torch.cat(
-            [self.bonus_tokens, spec_info.bonus_tokens], axis=0
-        )
-        self.topk_p = torch.cat([self.topk_p, spec_info.topk_p])
-        self.topk_index = torch.cat([self.topk_index, spec_info.topk_index])
+        if self.bonus_tokens is None:
+            self.bonus_tokens = spec_info.bonus_tokens
+        elif spec_info.bonus_tokens is not None:
+            self.bonus_tokens = torch.cat(
+                [self.bonus_tokens, spec_info.bonus_tokens], axis=0
+            )
+        if self.topk_p is None:
+            self.topk_p = spec_info.topk_p
+        elif spec_info.topk_p is not None:
+            self.topk_p = torch.cat([self.topk_p, spec_info.topk_p])
+        if self.topk_index is None:
+            self.topk_index = spec_info.topk_index
+        elif spec_info.topk_index is not None:
+            self.topk_index = torch.cat([self.topk_index, spec_info.topk_index])
 
 
 @dataclass
