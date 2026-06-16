@@ -1589,15 +1589,16 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         update_layer_ids: List[int],
         rebalance_experts_per_chunk: int,
     ):
-        p2p_missing_logical_experts = self.expert_location_updater.update(
+        p2p_missing_logical_experts = yield from self.expert_location_updater.update(
             self.model.routed_experts_weights_of_layer,
             new_expert_location_metadata,
             update_layer_ids=update_layer_ids,
+            rebalance_experts_per_chunk=rebalance_experts_per_chunk,
             nnodes=self.server_args.nnodes,
             rank=self.tp_rank,
         )
 
-        if len(p2p_missing_logical_experts) > 0:
+        if p2p_missing_logical_experts and len(p2p_missing_logical_experts) > 0:
             # Load the missing expert weights from disk
             if callable(getattr(self.model, "generate_weight_name_filter", None)):
                 # Filter and load only missing expert weights

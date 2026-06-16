@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os as _os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Set, Tuple
 
 import torch
@@ -16,6 +17,7 @@ from sglang.jit_kernel.deepseek_v4 import fused_rope, rmsnorm_self
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
@@ -89,6 +91,36 @@ def _env_csv(name: str) -> tuple[str, ...]:
     if not value:
         return ()
     return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def _local_num_token_non_padded_for_nsa_cp(
+    forward_batch, local_num_tokens: int
+) -> torch.Tensor:
+    """Convert the global non-padded token count to this CP rank's local rows."""
+    global_count = forward_batch.num_token_non_padded
+    assert global_count is not None
+
+    cp_rank = get_attention_cp_rank()
+    cp_size = get_attention_cp_size()
+    if is_nsa_prefill_cp_round_robin_split():
+        local_count = torch.div(global_count, cp_size, rounding_mode="floor")
+        local_count = local_count + ((global_count % cp_size) > cp_rank).to(
+            global_count.dtype
+        )
+        return torch.clamp(local_count, 0, local_num_tokens)
+
+    cp_meta = forward_batch.attn_cp_metadata
+    assert cp_meta is not None
+    global_count_cpu = forward_batch.num_token_non_padded_cpu
+    offset = 0
+    local_count_cpu = 0
+    for segment_idx, segment_len in enumerate(cp_meta.split_list):
+        next_offset = offset + segment_len
+        if segment_idx in cp_meta.zigzag_index:
+            local_count_cpu += max(0, min(global_count_cpu, next_offset) - offset)
+        offset = next_offset
+    local_count_cpu = min(local_count_cpu, local_num_tokens)
+    return global_count.new_tensor(local_count_cpu)
 
 
 def _maybe_tilelang_rmsnorm(
@@ -946,12 +978,22 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden_states = _a2a_scatter_chunks[r].contiguous()
             input_ids = input_ids.tensor_split(s)[r].contiguous()
             input_ids_global = input_ids_global.tensor_split(s)[r].contiguous()
-        hidden_states = self.mlp(
-            hidden_states,
-            forward_batch,
-            input_ids=input_ids,
-            input_ids_global=input_ids_global,
-        )
+        original_num_token_non_padded = None
+        if _use_cp and forward_batch.num_token_non_padded is not None:
+            original_num_token_non_padded = forward_batch.num_token_non_padded
+            forward_batch.num_token_non_padded = _local_num_token_non_padded_for_nsa_cp(
+                forward_batch, hidden_states.shape[0]
+            )
+        try:
+            hidden_states = self.mlp(
+                hidden_states,
+                forward_batch,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+            )
+        finally:
+            if original_num_token_non_padded is not None:
+                forward_batch.num_token_non_padded = original_num_token_non_padded
         if _use_tp_moe_gather:
             hidden_states, global_hidden_states = get_local_dp_buffer(), hidden_states
             dp_scatter(hidden_states, global_hidden_states, forward_batch)
@@ -977,11 +1019,16 @@ class DeepseekV4Model(nn.Module):
     ) -> None:
         super().__init__()
         self.pp_group = get_pp_group()
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            enable_tp=not is_dp_attention_enabled(),
-        )
+        self.hidden_size = config.hidden_size
+        self.n_hash_layers = getattr(config, "n_hash_layers", 0)
+        if self.pp_group.is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                enable_tp=not is_dp_attention_enabled(),
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
         self.rms_norm_eps = config.rms_norm_eps
         self.alt_streams = (
             [torch.cuda.Stream() for _ in range(5)] if (_is_cuda or _is_hip or _is_musa) else None
@@ -1054,15 +1101,29 @@ class DeepseekV4Model(nn.Module):
             hidden_states = cp_split_and_rebuild_data(forward_batch, hidden_states)
             positions = cp_split_and_rebuild_position(forward_batch, positions)
 
+        n_hash_layers = self.n_hash_layers
+        server_args = get_global_server_args()
+        record_expert_stats = (
+            server_args.enable_eplb
+            or server_args.expert_distribution_recorder_mode is not None
+        )
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
-            hidden_states = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                input_ids=input_ids,
-                input_ids_global=input_ids_global,
-            )
+            # Record expert stats for routed TopK layers only (skip hash MoE).
+            if record_expert_stats and i >= n_hash_layers:
+                layer_ctx = get_global_expert_distribution_recorder().with_current_layer(
+                    i
+                )
+            else:
+                layer_ctx = nullcontext()
+            with layer_ctx:
+                hidden_states = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                )
 
         if nsa_use_prefill_cp(forward_batch):
             hidden_states = cp_all_gather_rerange_output(
