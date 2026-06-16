@@ -412,9 +412,7 @@ def _try_tilelang_topk_ids_logical_to_physical_static_musa(
     ):
         return False
     if topk_ids.dtype == torch.int32 and logical_to_physical_map.dtype == torch.int64:
-        raise NotImplementedError(
-            "DeepSeekV4 MUSA static expert mapping requires int64 topk_ids when the physical map is int64"
-        )
+        logical_to_physical_map = logical_to_physical_map.to(torch.int32)
     if topk_ids.dim() != 2 or logical_to_physical_map.dim() != 1:
         raise NotImplementedError(
             "DeepSeekV4 MUSA static expert mapping requires 2D int32/int64 topk_ids and 1D int32/int64 map"

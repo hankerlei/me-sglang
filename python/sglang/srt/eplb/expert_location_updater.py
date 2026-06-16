@@ -61,7 +61,7 @@ class ExpertLocationUpdater:
         old_expert_location_metadata = get_global_expert_location_metadata()
         assert old_expert_location_metadata is not None
 
-        missing_logical_experts_by_layers = _update_expert_weights(
+        missing_logical_experts_by_layers = yield from _update_expert_weights(
             routed_experts_weights_of_layer=routed_experts_weights_of_layer,
             old_expert_location_metadata=old_expert_location_metadata,
             new_expert_location_metadata=new_expert_location_metadata,
@@ -75,14 +75,14 @@ class ExpertLocationUpdater:
             update_layer_ids=update_layer_ids,
         )
 
-        return missing_logical_experts_by_layers
+        return missing_logical_experts_by_layers or {}
 
 
 def _update_expert_weights(**kwargs):
     if get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_CANARY"):
-        return _update_expert_weights_with_canary(**kwargs)
+        return (yield from _update_expert_weights_with_canary(**kwargs))
     else:
-        yield from _update_expert_weights_raw(**kwargs)
+        return (yield from _update_expert_weights_raw(**kwargs))
 
 
 # can add watchdog as well
@@ -114,11 +114,12 @@ def _update_expert_weights_with_canary(
         )
         routed_experts_weights_of_layer[layer_id].append(canary_tensor)
 
-    missing_logical_experts_by_layers = _update_expert_weights_raw(
+    missing_logical_experts_by_layers = yield from _update_expert_weights_raw(
         routed_experts_weights_of_layer=routed_experts_weights_of_layer,
         old_expert_location_metadata=old_expert_location_metadata,
         new_expert_location_metadata=new_expert_location_metadata,
         update_layer_ids=update_layer_ids,
+        rebalance_experts_per_chunk=rebalance_experts_per_chunk,
         nnodes=nnodes,
         rank=rank,
     )
@@ -159,7 +160,7 @@ def _update_expert_weights_raw(
 
     for layer_id in update_layer_ids:
         missing_logical_experts_info: List[int] = []
-        update_expert_weights_single_layer(
+        yield from update_expert_weights_single_layer(
             routed_experts_weights=routed_experts_weights_of_layer[layer_id],
             temp_buffers=temp_buffers,
             old_physical_to_logical_map=old_expert_location_metadata.physical_to_logical_map_cpu[
@@ -238,8 +239,10 @@ def update_expert_weights_single_layer(
         # List[Tuple[logical_expert_id, List[P2POp]]]
         p2p_op_infos: List[Tuple[int, List[P2POp]]] = []
 
-        _handle_recv(buffer2weight_copy_infos, p2p_op_infos)
-        _create_isend_ops(p2p_op_infos)
+        _handle_recv(
+            buffer2weight_copy_infos, p2p_op_infos, target_logical_experts_ids
+        )
+        _create_isend_ops(p2p_op_infos, target_logical_experts_ids)
         _filter_p2p_ops(p2p_op_infos)
         _execute_p2p_ops(p2p_op_infos)
 
