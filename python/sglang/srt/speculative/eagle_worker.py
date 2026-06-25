@@ -903,6 +903,13 @@ class EAGLEWorker(TpModelWorker):
     def verify(self, batch: ScheduleBatch):
         spec_info: EagleVerifyInput = batch.spec_info
         seq_lens_pre_verify = batch.seq_lens.clone()
+        attn_backend = self.target_worker.model_runner.attn_backend
+        if hasattr(attn_backend, "update_c128_online_state_after_mtp_verify"):
+            from sglang.srt.layers.attention.dsv4.c128_online_eagle import (
+                reset_c128_verify_kv_cache,
+            )
+
+            reset_c128_verify_kv_cache(attn_backend)
         spec_info.prepare_for_verify(batch, self.page_size)
         spec_info.num_tokens_per_req = self.speculative_num_steps + 1
         batch.return_hidden_states = False
@@ -978,6 +985,14 @@ class EAGLEWorker(TpModelWorker):
         ):
             self._mamba_verify_update(
                 batch, res, logits_output, spec_info, seq_lens_pre_verify
+            )
+
+        if hasattr(attn_backend, "update_c128_online_state_after_mtp_verify"):
+            attn_backend.update_c128_online_state_after_mtp_verify(
+                model=self.target_worker.model_runner.model,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                accepted_kv_score_indices_per_req_cpu=res.accepted_kv_score_indices_per_req_cpu,
             )
 
         if batch.return_logprob:

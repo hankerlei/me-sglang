@@ -1208,6 +1208,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         verify_input.num_tokens_per_req = self.speculative_num_steps + 1
         bs = len(batch.seq_lens)
+        attn_backend = self.target_worker.model_runner.attn_backend
+        if hasattr(attn_backend, "update_c128_online_state_after_mtp_verify"):
+            from sglang.srt.layers.attention.dsv4.c128_online_eagle import (
+                reset_c128_verify_kv_cache,
+            )
+
+            reset_c128_verify_kv_cache(attn_backend)
+        seq_lens_pre_verify = batch.seq_lens.clone()
 
         # Batch 1: Target verify
         # Prepare for target verify in a separate stream
@@ -1310,6 +1318,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self.target_worker.model_runner.hybrid_lightning_config is not None
         ):
             self._mamba_verify_update(batch, accept_lens, accept_index, bs)
+
+        if hasattr(attn_backend, "update_c128_online_state_after_mtp_verify"):
+            accepted_kv_score_indices_per_req_cpu = [
+                [int(idx) for idx in row if idx != -1]
+                for row in accept_index.cpu().tolist()
+            ]
+            attn_backend.update_c128_online_state_after_mtp_verify(
+                model=self.target_worker.model_runner.model,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
+            )
 
         if not batch.forward_mode.is_idle():
             accept_tokens = predict[accept_index]

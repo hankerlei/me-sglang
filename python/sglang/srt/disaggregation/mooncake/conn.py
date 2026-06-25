@@ -76,7 +76,8 @@ class TransferInfo:
     required_dst_info_num: int
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
-    # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
+    dst_state_global_pages: Optional[List[int]] = None
+    # Note: always put the optional staging field at the final
     staging: Optional[StagingTransferInfo] = None
 
     @classmethod
@@ -86,10 +87,15 @@ class TransferInfo:
             dst_kv_indices = np.array([], dtype=np.int32)
             dst_aux_index = None
             dst_state_indices = []
+            dst_state_global_pages = []
         else:
             dst_kv_indices = np.frombuffer(msg[4], dtype=np.int32)
             dst_aux_index = int(msg[5].decode("ascii"))
             dst_state_indices = unpack_int_lists(msg[6], "i")
+            if len(msg) > 9 and msg[9] != b"":
+                dst_state_global_pages = list(np.frombuffer(msg[9], dtype=np.int32))
+            else:
+                dst_state_global_pages = []
             is_dummy = False
         return cls(
             room=int(msg[0].decode("ascii")),
@@ -104,6 +110,7 @@ class TransferInfo:
             decode_prefix_len=(
                 int(msg[8].decode("ascii")) if len(msg) > 8 and msg[8] != b"" else None
             ),
+            dst_state_global_pages=dst_state_global_pages,
         )
 
 
@@ -571,6 +578,7 @@ class MooncakeKVManager(CommonKVManager):
         prefill_data_indices: npt.NDArray[np.int32],
         dst_data_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
+        dst_item_lens: Optional[list[int]] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -625,28 +633,56 @@ class MooncakeKVManager(CommonKVManager):
             ]
         assert layers_params is not None
 
+        if dst_item_lens is None:
+            dst_item_lens = item_lens
+
         def set_transfer_blocks(
-            src_ptr: int, dst_ptr: int, item_len: int
+            src_ptr: int,
+            dst_ptr: int,
+            src_item_len: int,
+            dst_item_len: int,
         ) -> List[Tuple[int, int, int]]:
             transfer_blocks = []
             for prefill_index, decode_index in zip(prefill_kv_blocks, dst_kv_blocks):
-                src_addr = src_ptr + int(prefill_index[0]) * item_len
-                dst_addr = dst_ptr + int(decode_index[0]) * item_len
-                length = item_len * len(prefill_index)
-                transfer_blocks.append((src_addr, dst_addr, length))
+                if src_item_len == dst_item_len:
+                    src_addr = src_ptr + int(prefill_index[0]) * src_item_len
+                    dst_addr = dst_ptr + int(decode_index[0]) * dst_item_len
+                    length = src_item_len * len(prefill_index)
+                    transfer_blocks.append((src_addr, dst_addr, length))
+                else:
+                    for p_idx, d_idx in zip(prefill_index, decode_index):
+                        src_addr = src_ptr + int(p_idx) * src_item_len
+                        dst_addr = dst_ptr + int(d_idx) * dst_item_len
+                        transfer_blocks.append((src_addr, dst_addr, src_item_len))
             return transfer_blocks
 
         # Worker function for processing a single layer
-        def process_layer(src_ptr: int, dst_ptr: int, item_len: int) -> int:
-            transfer_blocks = set_transfer_blocks(src_ptr, dst_ptr, item_len)
+        def process_layer(
+            src_ptr: int,
+            dst_ptr: int,
+            src_item_len: int,
+            dst_item_len: int,
+        ) -> int:
+            transfer_blocks = set_transfer_blocks(
+                src_ptr, dst_ptr, src_item_len, dst_item_len
+            )
             return self._transfer_data(mooncake_session_id, transfer_blocks)
 
         # Worker function for processing all layers in a batch
-        def process_layers(layers_params: List[Tuple[int, int, int]]) -> int:
+        def process_layers(
+            layers_params: List[Tuple[int, int, int, int]],
+        ) -> int:
             transfer_blocks = []
-            for src_ptr, dst_ptr, item_len in layers_params:
-                transfer_blocks.extend(set_transfer_blocks(src_ptr, dst_ptr, item_len))
+            for src_ptr, dst_ptr, src_item_len, dst_item_len in layers_params:
+                transfer_blocks.extend(
+                    set_transfer_blocks(src_ptr, dst_ptr, src_item_len, dst_item_len)
+                )
             return self._transfer_data(mooncake_session_id, transfer_blocks)
+
+        layers_params_with_dst = [
+            (src_ptr, dst_ptr, src_item_len, dst_item_lens[i])
+            for i, (src_ptr, dst_ptr, src_item_len) in enumerate(layers_params)
+        ]
 
         if self.enable_custom_mem_pool:
             futures = [
@@ -654,9 +690,10 @@ class MooncakeKVManager(CommonKVManager):
                     process_layer,
                     src_ptr,
                     dst_ptr,
-                    item_len,
+                    src_item_len,
+                    dst_item_len,
                 )
-                for (src_ptr, dst_ptr, item_len) in layers_params
+                for (src_ptr, dst_ptr, src_item_len, dst_item_len) in layers_params_with_dst
             ]
             for future in concurrent.futures.as_completed(futures):
                 status = future.result()
@@ -668,7 +705,7 @@ class MooncakeKVManager(CommonKVManager):
         else:
             # Combining all layers' params in one batch transfer is more efficient
             # compared to using multiple threads
-            return process_layers(layers_params)
+            return process_layers(layers_params_with_dst)
 
     def send_kvcache(
         self,
@@ -909,6 +946,7 @@ class MooncakeKVManager(CommonKVManager):
         prefill_state_indices: List,
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+        prefill_state_global_pages: Optional[List[int]] = None,
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
@@ -993,16 +1031,40 @@ class MooncakeKVManager(CommonKVManager):
                     )
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
-                if len(src_indices) > len(dst_indices_local):
+                use_global_align = False
+                if st == StateType.SWA:
+                    from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                        align_dsv4_cp_state_dst_indices,
+                    )
+
+                    use_global_align = bool(
+                        prefill_state_global_pages and req.dst_state_global_pages
+                    )
+                    dst_indices_local = align_dsv4_cp_state_dst_indices(
+                        self,
+                        prefill_state_global_pages,
+                        dst_indices_local,
+                        req.dst_state_global_pages,
+                    )
+                if not use_global_align and len(src_indices) > len(dst_indices_local):
                     logger.warning(
                         f"len(prefill_state_indices) = {len(src_indices)}, len(dst_state_indices) = {len(dst_indices_local)}"
                     )
                     src_indices = src_indices[: len(dst_indices_local)]
-                elif len(src_indices) < len(dst_indices_local):
+                elif not use_global_align and len(src_indices) < len(dst_indices_local):
                     logger.warning(
                         f"len(prefill_state_indices) = {len(src_indices)}, len(dst_state_indices) = {len(dst_indices_local)}"
                     )
                     dst_indices_local = dst_indices_local[: len(src_indices)]
+                elif use_global_align and len(src_indices) != len(dst_indices_local):
+                    n = min(len(src_indices), len(dst_indices_local))
+                    logger.warning(
+                        "DSV4 CP state pair count mismatch after align: prefill=%s dst=%s",
+                        len(src_indices),
+                        len(dst_indices_local),
+                    )
+                    src_indices = src_indices[:n]
+                    dst_indices_local = dst_indices_local[:n]
                 rc = (
                     self._send_kvcache_generic(
                         mooncake_session_id=req.mooncake_session_id,
@@ -1307,14 +1369,22 @@ class MooncakeKVManager(CommonKVManager):
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
+                                    prefill_state_global_pages=kv_chunk.state_global_pages,
                                 )
 
                             # Only the last chunk we need to send the aux data
-                            ret = self.send_aux(
-                                req,
-                                kv_chunk.prefill_aux_index,
-                                target_rank_registration_info.dst_aux_ptrs,
+                            from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                                should_dsv4_cp_rank_send_aux,
                             )
+
+                            if should_dsv4_cp_rank_send_aux(self):
+                                ret = self.send_aux(
+                                    req,
+                                    kv_chunk.prefill_aux_index,
+                                    target_rank_registration_info.dst_aux_ptrs,
+                                )
+                            else:
+                                ret = 0
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append(
                                 (req.endpoint, req.dst_port, req.room)
@@ -1548,9 +1618,16 @@ class MooncakeKVManager(CommonKVManager):
         aux_index: Optional[int] = None,
         state_indices: Optional[List] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        state_global_pages: Optional[List[int]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
-        assert not is_last_chunk or (is_last_chunk and aux_index is not None)
+        if is_last_chunk and aux_index is None:
+            from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                should_dsv4_cp_rank_send_aux,
+            )
+
+            if should_dsv4_cp_rank_send_aux(self):
+                raise RuntimeError("Missing aux index for last chunk")
 
         if (
             bootstrap_room not in self.request_status
@@ -1585,6 +1662,7 @@ class MooncakeKVManager(CommonKVManager):
                 is_last_chunk=is_last_chunk,
                 prefill_aux_index=aux_index,
                 state_indices=state_indices,
+                state_global_pages=state_global_pages,
                 trace_ctx=trace_ctx,
             )
         )
@@ -1688,12 +1766,21 @@ class MooncakeKVSender(CommonKVSender):
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
+        state_global_pages: Optional[List[int]] = None,
     ):
         kv_indices, index_slice, is_last_chunk, should_skip = (
             self._prepare_send_indices(kv_indices, state_indices)
         )
         if should_skip:
             return
+
+        aux_index = self.aux_index
+        if is_last_chunk:
+            from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                maybe_clear_dsv4_cp_aux_index,
+            )
+
+            aux_index = maybe_clear_dsv4_cp_aux_index(self.kv_mgr, aux_index)
 
         if not is_last_chunk:
             self.kv_mgr.add_transfer_request(
@@ -1709,8 +1796,9 @@ class MooncakeKVSender(CommonKVSender):
                 kv_indices,
                 index_slice,
                 True,
-                aux_index=self.aux_index,
+                aux_index=aux_index,
                 state_indices=state_indices,
+                state_global_pages=state_global_pages,
                 trace_ctx=self.trace_ctx.copy_for_thread(),
             )
         self._record_transfer_indices(kv_indices, state_indices)
@@ -1839,6 +1927,7 @@ class MooncakeKVReceiver(CommonKVReceiver):
         aux_index: Optional[int] = None,
         state_indices: Optional[List] = None,
         decode_prefix_len: Optional[int] = None,
+        state_global_pages: Optional[List[int]] = None,
     ):
         if self.bootstrap_infos is None:
             self.kv_mgr.record_failure(
@@ -1880,6 +1969,14 @@ class MooncakeKVReceiver(CommonKVReceiver):
                         packed_state_indices,
                         str(self.required_dst_info_num).encode("ascii"),
                         str(decode_prefix_len or 0).encode("ascii"),
+                        (
+                            np.array(
+                                state_global_pages,
+                                dtype=np.int32,
+                            ).tobytes()
+                            if not is_dummy and state_global_pages is not None
+                            else b""
+                        ),
                     ]
                 )
         self.init_time = time.time()

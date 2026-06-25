@@ -25,7 +25,7 @@ def _is_musa_tensor(tensor: torch.Tensor) -> bool:
 
 
 def _use_online_compress() -> bool:
-    return envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not is_musa()
+    return envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
 
 def _env_enabled(name: str, default: str = "1") -> bool:
@@ -556,8 +556,7 @@ class CompressorPrefillPlan(NamedTuple):
         # plan struct semantics differ (last-token coords + window_len).
         if (
             compress_ratio == 128
-            and not _is_musa_device(device)
-            and _use_online_compress()
+            and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
         ):
             return CompressorPrefillPlan._generate_online(
                 num_q_tokens=num_q_tokens,
@@ -610,10 +609,20 @@ class CompressorPrefillPlan(NamedTuple):
         device: torch.device,
         use_cuda_graph: bool,
     ) -> CompressorPrefillPlan:
-        # Online plan host-side path: only CPU/cuda-host implemented today.
-        # Move inputs to CPU pinned memory then bounce the result to device.
+        # Online plan is host-only logic. On MUSA, avoid JIT (mcc cannot compile
+        # c128_online.cuh device kernels pulled in by the plan module).
         seq_lens_cpu = seq_lens.detach().to(torch.int64).cpu()
         extend_lens_cpu = extend_lens.detach().to(torch.int64).cpu()
+        if _is_musa_device(device):
+            compress_rows, write_rows, _, _ = _plan_online_c128_prefill_host(
+                extend_lens_cpu, seq_lens_cpu, num_q_tokens, use_cuda_graph
+            )
+            return CompressorPrefillPlan(
+                128,
+                _pack_prefill_plan_rows(compress_rows, device),
+                _pack_prefill_plan_rows(write_rows, device),
+            )
+
         plan_tensor = torch.empty(
             (2, num_q_tokens, 16),
             dtype=torch.uint8,
@@ -664,8 +673,56 @@ def _is_musa_device(device: torch.device) -> bool:
 def _pack_prefill_plan_rows(rows: list[tuple[int, int, int, int]], device: torch.device) -> torch.Tensor:
     if not rows:
         return torch.empty((0, 16), dtype=torch.uint8, device=device)
-    plan_u32 = torch.tensor(rows, dtype=torch.int32, device="cpu")
+    # uint32: cuda-graph padding uses 0xFFFFFFFF sentinel (overflows signed int32).
+    plan_u32 = torch.tensor(rows, dtype=torch.uint32, device="cpu")
     return plan_u32.view(torch.uint8).reshape(len(rows), 16).to(device, non_blocking=True)
+
+
+def _plan_online_c128_prefill_host(
+    extend_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_q_tokens: int,
+    use_cuda_graph: bool,
+) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]], int, int]:
+    """Host-side online c128 prefill plan (same semantics as c128_online.cuh plan_online_prefill_host)."""
+    assert extend_lens.shape == seq_lens.shape
+    seq_lens_list = seq_lens.to(torch.int64).cpu().tolist()
+    extend_lens_list = extend_lens.to(torch.int64).cpu().tolist()
+    compress_rows: list[tuple[int, int, int, int]] = []
+    write_rows: list[tuple[int, int, int, int]] = []
+    counter = 0
+    for batch_id, (seq_len, extend_len) in enumerate(zip(seq_lens_list, extend_lens_list)):
+        assert 0 < extend_len <= seq_len
+        prefix_len = seq_len - extend_len
+        end_pos = prefix_len + extend_len
+        pos = prefix_len
+        while pos < end_pos:
+            chunk_start = (pos // 128) * 128
+            seg_end = min(end_pos, chunk_start + 128)
+            seg_len = seg_end - pos
+            chunk_off = pos - chunk_start
+            last_pos = seg_end - 1
+            last_ragged = counter + (last_pos - prefix_len)
+            row = (last_ragged, batch_id, last_pos, seg_len)
+            if chunk_off + seg_len == 128:
+                compress_rows.append(row)
+            else:
+                write_rows.append(row)
+            pos = seg_end
+        counter += extend_len
+    assert counter == num_q_tokens, (
+        f"online c128 plan token count mismatch: built {counter}, expected {num_q_tokens}"
+    )
+    compress_count = len(compress_rows)
+    write_count = len(write_rows)
+    if use_cuda_graph:
+        invalid = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+        while len(compress_rows) < num_q_tokens:
+            compress_rows.append(invalid)
+        while len(write_rows) < num_q_tokens:
+            write_rows.append(invalid)
+        return compress_rows, write_rows, num_q_tokens, num_q_tokens
+    return compress_rows, write_rows, compress_count, write_count
 
 
 def _musa_compress_prefill_plan(
@@ -756,8 +813,103 @@ def compress_forward(
     out: Optional[torch.Tensor] = None,
     seq_lens: Optional[torch.Tensor] = None,
     extend_lens: Optional[torch.Tensor] = None,
+    disable_state_update: bool = False,
 ) -> torch.Tensor:
+    is_online_c128 = (
+        compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+    )
+    if plan is not None and is_online_c128 and plan.is_decode:
+        from sglang.srt.layers.attention.dsv4.c128_online_triton import (
+            compress_online_decode_forward,
+        )
+
+        assert head_dim % 128 == 0
+        num_q_tokens = kv_score_input.shape[0]
+        if out is None:
+            out = kv_score_input.new_empty((num_q_tokens, head_dim))
+        assert isinstance(plan, CompressorDecodePlan)
+        return compress_online_decode_forward(
+            kv_score_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            plan,
+            out,
+            head_dim,
+            disable_state_update=disable_state_update,
+        )
+
+    if (
+        plan is not None
+        and is_online_c128
+        and not plan.is_decode
+        and disable_state_update
+    ):
+        from sglang.srt.layers.attention.dsv4.c128_online_triton import (
+            compress_online_prefill_verify_forward,
+        )
+
+        assert head_dim % 128 == 0
+        num_q_tokens = kv_score_input.shape[0]
+        if out is None:
+            out = kv_score_input.new_empty((num_q_tokens, head_dim))
+        if not _is_musa_tensor(kv_score_input):
+            online_module = _jit_compress_128_online_module(head_dim=head_dim)
+            empty_write = plan.write_plan[:0]
+            online_module.prefill(
+                kv_score_buffer,
+                kv_score_input,
+                out,
+                ape,
+                indices,
+                plan.compress_plan,
+                empty_write,
+                extra_data,
+            )
+            return out
+        return compress_online_prefill_verify_forward(
+            kv_score_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            plan,
+            extra_data,
+            out,
+            head_dim,
+        )
+
+    if (
+        plan is not None
+        and is_online_c128
+        and not plan.is_decode
+        and not disable_state_update
+        and _is_musa_tensor(kv_score_input)
+    ):
+        from sglang.srt.layers.attention.dsv4.c128_online_triton import (
+            compress_online_prefill_forward,
+        )
+
+        assert head_dim % 128 == 0
+        num_q_tokens = kv_score_input.shape[0]
+        if out is None:
+            out = kv_score_input.new_empty((num_q_tokens, head_dim))
+        return compress_online_prefill_forward(
+            kv_score_buffer,
+            kv_score_input,
+            ape,
+            indices,
+            plan,
+            extra_data,
+            out,
+            head_dim,
+        )
+
     if _is_musa_tensor(kv_score_input) and _musa_tilelang_compress_enabled():
+        if is_online_c128:
+            raise NotImplementedError(
+                "online c128 prefill on MUSA requires TARGET_VERIFY deferred path "
+                "(disable_state_update) or non-spec decode; online decode uses Triton"
+            )
         assert head_dim % 128 == 0
         num_q_tokens = kv_score_input.shape[0]
         if out is None:

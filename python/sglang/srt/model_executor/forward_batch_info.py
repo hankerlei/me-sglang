@@ -557,6 +557,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if skip_attn_backend_init:
             self.mark_forward_metadata_ready()
 
+    # Online c128 + EAGLE: verify reads state only; commit after accept via decode replay.
+    disable_c128_state_update: bool = False
+
     @classmethod
     def init_new(
         cls,
@@ -848,6 +851,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 dtype=torch.int64,
                 pin_memory=is_pin_memory_available(batch.device),
             ).to(batch.device, non_blocking=True)
+
+    def should_disable_c128_state_update(self) -> bool:
+        """Online c128 + EAGLE TARGET_VERIFY: read state only during verify."""
+        if self.disable_c128_state_update:
+            return True
+        from sglang.srt.environ import envs
+
+        return (
+            envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+            and self.forward_mode.is_target_verify()
+        )
 
     def adjust_num_token_non_padded_for_attn_tp(self, server_args) -> None:
         """Make num_token_non_padded local to this attention-TP rank."""

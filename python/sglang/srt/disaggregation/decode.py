@@ -74,6 +74,8 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
     ReqToTokenPool,
@@ -982,6 +984,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
             seq_len = len(decode_req.req.origin_input_ids)
+            state_global_pages = None
 
             def _mamba_payload():
                 return [
@@ -1004,11 +1007,44 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         window_kv_indices_full
                     )
                 )
-                return kv_to_page_indices(
-                    window_kv_indices_swa.cpu().numpy(), page_size
-                )
+                nonlocal state_global_pages
+                swa_page_size = getattr(self.token_to_kv_pool, "swa_page_size", page_size)
+                if isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
+                    from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                        build_swa_state_index_pairs,
+                        dsv4_decode_send_state_global_pages,
+                        unique_swa_page_indices,
+                    )
+
+                    if dsv4_decode_send_state_global_pages(self.kv_manager):
+                        first_page = int(
+                            self.req_to_token_pool.req_to_token[
+                                decode_req.req.req_pool_idx, 0
+                            ].item()
+                            // page_size
+                        )
+                        global_pages, swa_pages = build_swa_state_index_pairs(
+                            window_kv_indices_full.cpu().numpy(),
+                            window_kv_indices_swa.cpu().numpy(),
+                            page_size,
+                            swa_page_size,
+                            first_page=first_page,
+                        )
+                        state_indices = swa_pages.tolist()
+                        state_global_pages = global_pages.tolist()
+                        return state_indices
+                    else:
+                        return unique_swa_page_indices(
+                            window_kv_indices_swa.cpu().numpy(), swa_page_size
+                        )
+                else:
+                    return kv_to_page_indices(
+                        window_kv_indices_swa.cpu().numpy(), page_size
+                    )
 
             def _dsa_payload():
+                if not isinstance(self.token_to_kv_pool, DSATokenToKVPool):
+                    return None
                 kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.req_pool_idx, :seq_len
                 ]
@@ -1040,6 +1076,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.metadata_buffer_index,
                 state_indices,
                 decode_prefix_len=total_prefix_len,
+                state_global_pages=state_global_pages,
             )
             if (
                 self.transfer_queue.enable_staging

@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _is_musa = is_musa()
 
-ONLINE_C128 = not (_is_hip or _is_musa) and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
 
 def get_compress_state_ring_size(
@@ -36,7 +36,6 @@ def get_compress_state_ring_size(
     # 128-slot ring buffer of raw tokens, so ring_size collapses to 1. Online
     # is incompatible with speculative decode for now.
     if compress_ratio == 128 and ONLINE_C128:
-        assert not is_speculative, "online c128 does not support MTP"
         return 1
     if is_speculative:
         return 16 if compress_ratio == 4 else 256

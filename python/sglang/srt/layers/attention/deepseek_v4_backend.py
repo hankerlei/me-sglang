@@ -380,7 +380,7 @@ class DSV4Metadata:
         maybe_copy_inplace(
             self.c4_compress_metadata, src=static_metadata.c4_compress_metadata
         )
-        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not _is_musa:
+        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
             # Online c128 prefill metadata may carry Python-side planner state,
             # so assign the freshly built per-replay object.
             self.c128_compress_metadata = static_metadata.c128_compress_metadata
@@ -1786,6 +1786,27 @@ class DeepseekV4AttnBackend(
         swa_indices = self.token_to_kv_pool.translate_loc_from_full_to_swa(raw_indices)
         # flash_mla attention requires int32 page indices.
         return swa_indices.to(torch.int32)
+
+    def update_c128_online_state_after_mtp_verify(
+        self,
+        *,
+        model,
+        req_pool_indices: torch.Tensor,
+        seq_lens_pre_verify: torch.Tensor,
+        accepted_kv_score_indices_per_req_cpu: List[List[int]],
+    ) -> None:
+        from sglang.srt.layers.attention.dsv4.c128_online_eagle import (
+            update_c128_online_state_after_mtp_verify,
+        )
+
+        update_c128_online_state_after_mtp_verify(
+            attn_backend=self,
+            model=model,
+            req_pool_indices=req_pool_indices,
+            req_to_token=self.req_to_token,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
+        )
 
 
 class DeepseekV4MultiStepBackend(DeepseekV4AttnBackend):

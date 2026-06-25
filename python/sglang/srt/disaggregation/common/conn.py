@@ -75,6 +75,7 @@ class PrefillServerInfo:
     page_size: Optional[int]
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
+    state_item_lens_sum: Optional[int] = None
 
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
@@ -94,6 +95,8 @@ class PrefillServerInfo:
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
         )
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
+        if self.state_item_lens_sum is not None:
+            self.state_item_lens_sum = int(self.state_item_lens_sum)
 
 
 @dataclasses.dataclass
@@ -278,7 +281,34 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --kv-cache-dtype value."
             )
 
+        if (
+            info.state_item_lens_sum is not None
+            and info.state_item_lens_sum > self.state_item_lens_sum
+        ):
+            raise RuntimeError(
+                f"State pool layout mismatch: prefill state_item_lens_sum="
+                f"{info.state_item_lens_sum} exceeds decode "
+                f"state_item_lens_sum={self.state_item_lens_sum}. Ensure both "
+                f"nodes use the same SGLANG_OPT_USE_ONLINE_COMPRESS setting."
+            )
+        if (
+            info.state_item_lens_sum is not None
+            and info.state_item_lens_sum < self.state_item_lens_sum
+        ):
+            logger.warning_once(
+                "Decode state pool is larger than prefill "
+                "(expected when prefill has no MTP and decode runs EAGLE). "
+                "Prefill target-model state is copied into decode slots using "
+                "prefill-side slot sizes."
+            )
+
         self._resolve_rank_mapping(info)
+        if getattr(self.kv_args, "mla_compression_ratios", None):
+            from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                maybe_apply_dsv4_pd_rank_mapping,
+            )
+
+            maybe_apply_dsv4_pd_rank_mapping(self, info)
         self.prefill_info_table[bootstrap_addr] = info
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
@@ -419,6 +449,7 @@ class CommonKVManager(BaseKVManager):
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.server_args.kv_cache_dtype,
             "load_balance_method": self.server_args.load_balance_method,
+            "state_item_lens_sum": self.state_item_lens_sum,
         }
 
         max_retries, initial_delay, max_delay = 5, 1.0, 30.0
@@ -568,6 +599,13 @@ class CommonKVManager(BaseKVManager):
         c4_off_e = sum(1 for r in mla_ratios[:end_layer] if r == 4)
         c128_off_s = sum(1 for r in mla_ratios[:start_layer] if r == 128)
         c128_off_e = sum(1 for r in mla_ratios[:end_layer] if r == 128)
+
+        # Decode-only EAGLE: draft compress KV is appended after target compress KV
+        # in dst registration while prefill sends target buffers only.
+        if len(dst_kv_ptrs) > kv_layout_len and len(src_kv_ptrs) <= kv_layout_len:
+            return self._mla_slice_ptrs_for_pp(
+                src_kv_ptrs, dst_kv_ptrs[:kv_layout_len], mla_ratios
+            )
 
         if len(dst_kv_ptrs) == kv_layout_len:
             sliced_dst = (
@@ -735,6 +773,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
+        self._transfer_first_page: Optional[int] = None
         # inner state
         self.curr_idx = 0
         self.init_time: Optional[float] = None
@@ -786,8 +825,27 @@ class CommonKVSender(BaseKVSender):
     def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
         self.num_kv_indices = num_kv_indices
         self.aux_index = aux_index
+        self._transfer_first_page = None
         logger.debug(
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
+        )
+
+    def _filter_kv_indices_for_cp_rank(
+        self, kv_indices: npt.NDArray[np.int32], index_slice: slice
+    ) -> Tuple[npt.NDArray[np.int32], slice]:
+        from sglang.srt.disaggregation.utils import filter_kv_indices_for_cp_rank
+
+        if kv_indices.size > 0 and self._transfer_first_page is None:
+            self._transfer_first_page = int(kv_indices.min())
+        first_page = (
+            self._transfer_first_page if self._transfer_first_page is not None else 0
+        )
+        return filter_kv_indices_for_cp_rank(
+            self.kv_mgr,
+            kv_indices,
+            index_slice,
+            total_pages=self.num_kv_indices,
+            first_page=first_page,
         )
 
     def pop_decode_prefix_len(self) -> int:
@@ -854,6 +912,7 @@ class CommonKVSender(BaseKVSender):
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
+        state_global_pages: Optional[List[int]] = None,
     ):
         pass
 
@@ -1083,6 +1142,8 @@ class CommonKVReceiver(BaseKVReceiver):
         kv_indices: npt.NDArray[np.int32],
         aux_index: Optional[int] = None,
         state_indices: Optional[List] = None,
+        decode_prefix_len: Optional[int] = None,
+        state_global_pages: Optional[List[int]] = None,
     ):
         raise NotImplementedError
 
@@ -1172,6 +1233,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.dp_size = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
+        self.state_item_lens_sum: Optional[int] = None
         self.follow_bootstrap_room: Optional[bool] = None
         self.prefill_port_table: Dict[
             int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
@@ -1239,6 +1301,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         rank_port = int(data["rank_port"])
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
+        state_item_lens_sum = data.get("state_item_lens_sum")
 
         if self.attn_tp_size is None:
             self.attn_tp_size = attn_tp_size
@@ -1257,6 +1320,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         if self.kv_cache_dtype is None and kv_cache_dtype is not None:
             self.kv_cache_dtype = kv_cache_dtype
+
+        if state_item_lens_sum is not None:
+            state_item_lens_sum = int(state_item_lens_sum)
+            if self.state_item_lens_sum is None:
+                self.state_item_lens_sum = state_item_lens_sum
+            elif self.state_item_lens_sum != state_item_lens_sum:
+                logger.error(
+                    "Inconsistent state_item_lens_sum across prefill workers: "
+                    f"existing={self.state_item_lens_sum}, new={state_item_lens_sum}"
+                )
 
         if self.follow_bootstrap_room is None:
             load_balance_method = data.get(
@@ -1327,6 +1400,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     if self.follow_bootstrap_room is not None
                     else True
                 ),
+                state_item_lens_sum=self.state_item_lens_sum,
             )
             return web.json_response(dataclasses.asdict(info), status=200)
 

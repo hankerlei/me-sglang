@@ -939,7 +939,8 @@ class SchedulerDisaggregationPrefillMixin:
             .cpu()
             .numpy()
         )
-        state_indices: Optional[List] = None
+        state_indices = None
+        state_global_pages = None
         if last_chunk and self.pp_group.is_last_rank:
             self.disagg_metadata_buffers.set_buf(req)
 
@@ -961,6 +962,7 @@ class SchedulerDisaggregationPrefillMixin:
                 ]
 
             def _swa_payload():
+                nonlocal state_global_pages
                 window_size = self.sliding_window_size
                 window_start = max(0, seq_len - window_size)
                 window_start = (window_start // page_size) * page_size
@@ -972,11 +974,41 @@ class SchedulerDisaggregationPrefillMixin:
                         window_kv_indices_full
                     )
                 )
-                return kv_to_page_indices(
-                    window_kv_indices_swa.cpu().numpy(), page_size
+                kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+                swa_page_size = getattr(kvcache, "swa_page_size", page_size)
+                kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
+                from sglang.srt.disaggregation.dsv4_pd_disagg import (
+                    dsv4_prefill_use_swa_state_helper,
+                    prepare_prefill_swa_state_indices,
                 )
 
+                if (
+                    isinstance(kvcache, DeepSeekV4TokenToKVPool)
+                    and kv_mgr is not None
+                    and hasattr(req.disagg_kv_sender, "num_kv_indices")
+                    and dsv4_prefill_use_swa_state_helper(kv_mgr)
+                ):
+                    first_page = int(
+                        self.req_to_token_pool.req_to_token[req.req_pool_idx, 0].item()
+                        // page_size
+                    )
+                    state_indices, state_global_pages = prepare_prefill_swa_state_indices(
+                        kv_mgr,
+                        window_kv_indices_full.cpu().numpy(),
+                        window_kv_indices_swa.cpu().numpy(),
+                        page_size,
+                        swa_page_size,
+                        req.disagg_kv_sender.num_kv_indices,
+                        first_page,
+                    )
+                    return state_indices
+                else:
+                    return kv_to_page_indices(
+                        window_kv_indices_swa.cpu().numpy(), page_size
+                    )
+
             def _dsa_payload():
+                seq_len = len(req.fill_ids)
                 kv_indices_full = self.req_to_token_pool.req_to_token[
                     req.req_pool_idx, :seq_len
                 ]
@@ -999,7 +1031,9 @@ class SchedulerDisaggregationPrefillMixin:
         page_indices = kv_to_page_indices(kv_indices, page_size)
         if not req.disagg_kv_sender.should_send_kv_chunk(len(page_indices), last_chunk):
             return
-        req.disagg_kv_sender.send(page_indices, state_indices)
+        req.disagg_kv_sender.send(
+            page_indices, state_indices, state_global_pages=state_global_pages
+        )
         req.start_send_idx = end_idx
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:

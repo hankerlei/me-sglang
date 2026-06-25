@@ -363,11 +363,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # and assumes a strict forward-only schedule. Speculative decode (MTP)
         # would need rollback / replay across draft and verify, which the
         # online path doesn't support yet.
-        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not is_musa():
-            assert (
-                mr.spec_algorithm.is_none()
-            ), "SGLANG_OPT_USE_ONLINE_COMPRESS does not support speculative decode (MTP) yet"
-            logger.info("DSV4 compressed attention: online c128 enabled (ring_size=1)")
+        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+            logger.info(
+                "DSV4 compressed attention: online c128 enabled (ring_size=1, EAGLE deferred decode replay)"
+            )
 
     def _get_bytes_per_full_token(self) -> float:
         kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
@@ -383,7 +382,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Online c128 stores (max, sum, kv) per slot (3*head_dim) instead of
         # raw (kv, score) (2*head_dim). Combined with ring_size=1 this still
         # nets a large reduction (~3/256x) but the per-slot bytes go up.
-        c128_online = envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not is_musa()
+        c128_online = envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
         c128_state_bytes = (
             (3 if c128_online else 2 * 1) * attn_head_dim * state_dtype_size
         )

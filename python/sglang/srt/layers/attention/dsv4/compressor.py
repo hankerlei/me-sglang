@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Literal, NamedTuple, Optional
 
 import torch
 import torch.nn as nn
 
 from sglang.jit_kernel.dsv4 import linear_bf16_fp32, triton_create_paged_compress_data
 from sglang.jit_kernel.dsv4.compress_old import (
-    CompressorDecodePlan,
-    CompressorPrefillPlan,
-    compress_forward,
-    compress_fused_norm_rope_inplace,
+    CompressorDecodePlan as OldCompressorDecodePlan,
+    CompressorPrefillPlan as OldCompressorPrefillPlan,
+    compress_forward as old_compress_forward,
+    compress_fused_norm_rope_inplace as old_compress_fused_norm_rope_inplace,
 )
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
@@ -40,6 +40,80 @@ if _use_aiter:
 
     _tgemm = tgemm
 
+CompressPlan = Any
+
+
+def _use_musa_online_c128(compress_ratio: int) -> bool:
+    return (
+        _is_musa
+        and compress_ratio == 128
+        and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+    )
+
+
+def _make_decode_plan(compress_ratio: Literal[4, 128], seq_lens: torch.Tensor):
+    if _use_musa_online_c128(compress_ratio):
+        from sglang.jit_kernel.deepseek_v4 import CompressorDecodePlan
+
+        return CompressorDecodePlan(compress_ratio, seq_lens)
+    return OldCompressorDecodePlan(compress_ratio, seq_lens)
+
+
+def _make_prefill_plan(
+    *,
+    compress_ratio: Literal[4, 128],
+    num_q_tokens: int,
+    seq_lens: torch.Tensor,
+    extend_lens: torch.Tensor,
+    device: torch.device,
+    use_cuda_graph: bool = False,
+):
+    if _use_musa_online_c128(compress_ratio):
+        from sglang.jit_kernel.deepseek_v4 import CompressorPrefillPlan
+
+        return CompressorPrefillPlan.generate(
+            compress_ratio=compress_ratio,
+            num_q_tokens=num_q_tokens,
+            seq_lens=seq_lens,
+            extend_lens=extend_lens,
+            device=device,
+            use_cuda_graph=use_cuda_graph,
+        )
+    return OldCompressorPrefillPlan.generate(
+        compress_ratio=compress_ratio,
+        num_q_tokens=num_q_tokens,
+        seq_lens=seq_lens,
+        extend_lens=extend_lens,
+        device=device,
+        use_cuda_graph=use_cuda_graph,
+    )
+
+
+def _compress_forward(
+    *,
+    compress_ratio: Literal[4, 128],
+    **kwargs,
+):
+    if _use_musa_online_c128(compress_ratio):
+        from sglang.jit_kernel.deepseek_v4 import compress_forward
+
+        return compress_forward(compress_ratio=compress_ratio, **kwargs)
+    kwargs.pop("disable_state_update", None)
+    return old_compress_forward(compress_ratio=compress_ratio, **kwargs)
+
+
+def _compress_fused_norm_rope_inplace(
+    *,
+    compress_ratio: Literal[4, 128],
+    **kwargs,
+) -> None:
+    if _use_musa_online_c128(compress_ratio):
+        from sglang.jit_kernel.deepseek_v4 import compress_fused_norm_rope_inplace
+
+        compress_fused_norm_rope_inplace(**kwargs)
+        return
+    old_compress_fused_norm_rope_inplace(**kwargs)
+
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
@@ -50,7 +124,7 @@ if TYPE_CHECKING:
 class FusedCompressMetadata(NamedTuple):
     write_loc: torch.Tensor
     extra_data: Optional[torch.Tensor]
-    plan: Union[CompressorDecodePlan, CompressorPrefillPlan]
+    plan: CompressPlan
 
     def copy_(self, other: FusedCompressMetadata) -> None:
         from .metadata import maybe_copy_inplace
@@ -93,7 +167,7 @@ class CompressorBackendMixin:
             if (
                 compress_ratio == 128
                 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
-                and not _is_musa
+                and not _is_hip
             ):
                 kv_score_buffer = kv_score_buffer.view(-1, 1, head_dim * 3)
             else:
@@ -147,7 +221,7 @@ class CompressorBackendMixin:
                 )
             return kv_compressed
 
-        kv_compressed = compress_forward(
+        kv_compressed = _compress_forward(
             kv_score_buffer=kv_score_buffer,
             kv_score_input=kv_score_input,
             ape=ape,
@@ -156,13 +230,15 @@ class CompressorBackendMixin:
             compress_ratio=compress_ratio,
             head_dim=head_dim,
             extra_data=extra_data,
+            disable_state_update=forward_batch.should_disable_c128_state_update(),
         )
-        compress_fused_norm_rope_inplace(
-            kv_compressed,
-            norm.weight,
-            norm.variance_epsilon,
-            freqs_cis_cache,
-            plan,
+        _compress_fused_norm_rope_inplace(
+            compress_ratio=compress_ratio,
+            kv=kv_compressed,
+            weight=norm.weight,
+            eps=norm.variance_epsilon,
+            freq_cis=freqs_cis_cache,
+            plan=plan,
         )
         return rotate_activation(kv_compressed) if rotate else kv_compressed
 
@@ -245,16 +321,16 @@ def is_overlap_compress(compress_ratio: int) -> bool:
 def make_compressor_plan(
     compress_ratio: Literal[4, 128],
     forward_batch: ForwardBatch,
-) -> Union[CompressorDecodePlan, CompressorPrefillPlan]:
+) -> CompressPlan:
     if forward_batch.forward_mode.is_decode():
         seq_lens_32 = forward_batch.seq_lens.to(torch.int32)
-        return CompressorDecodePlan(compress_ratio, seq_lens_32)
+        return _make_decode_plan(compress_ratio, seq_lens_32)
     if forward_batch.forward_mode.is_prefill():
         assert not forward_batch.forward_mode.is_target_verify()
         extend_lens_list = forward_batch.extend_seq_lens_cpu
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_list is not None and seq_lens_cpu is not None
-        return CompressorPrefillPlan.generate(
+        return _make_prefill_plan(
             compress_ratio=compress_ratio,
             num_q_tokens=sum(extend_lens_list),
             seq_lens=seq_lens_cpu,
@@ -327,7 +403,7 @@ def create_paged_compressor_data(
                 seq_lens=torch.tensor(seq_lens_cpu),
                 extend_lens=torch.tensor(extend_lens_cpu),
             )
-        plan = CompressorPrefillPlan.generate(
+        plan = _make_prefill_plan(
             compress_ratio=compress_ratio,
             device=seq_lens.device,
             use_cuda_graph=use_prefill_cuda_graph,
@@ -343,7 +419,7 @@ def create_paged_compressor_data(
             extra_data = get_raw_loc(write_positions - compress_ratio)
         else:
             extra_data = None
-        plan = CompressorDecodePlan(compress_ratio, seq_lens.to(torch.int32))
+        plan = _make_decode_plan(compress_ratio, seq_lens.to(torch.int32))
 
     return FusedCompressMetadata(write_loc=write_loc, extra_data=extra_data, plan=plan)
 
@@ -444,6 +520,16 @@ class Compressor(nn.Module):
 
         if TYPE_CHECKING:
             assert isinstance(attn_backend, DeepseekV4AttnBackend)
+        if (
+            self.ratio == 128
+            and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.layers.attention.dsv4.c128_online_eagle import (
+                cache_c128_verify_kv_score,
+            )
+
+            cache_c128_verify_kv_score(attn_backend, self.layer_id, kv_score)
         kv_score_buffer = self.get_state_pool(attn_backend).kv_score_buffer.kv_score
         return attn_backend.forward_compress(
             kv_score_buffer=kv_score_buffer,

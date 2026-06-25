@@ -502,6 +502,7 @@ def page_indices_to_cp_rank_page_indices(
     total_pages: int,
     cp_rank: int,
     cp_size: int,
+    first_page: Optional[int] = None,
 ) -> np.ndarray:
     """
     Filter page_indices (which are *global* page ids in the KV pool) to those
@@ -523,7 +524,10 @@ def page_indices_to_cp_rank_page_indices(
     if page_indices.size == 0:
         return np.asarray(page_indices)
 
-    first_page = int(page_indices.min())
+    if first_page is None:
+        first_page = int(page_indices.min())
+    else:
+        first_page = int(first_page)
     base = total_pages // cp_size
     rem = total_pages % cp_size
 
@@ -544,10 +548,17 @@ def page_indices_to_cp_rank_page_indices(
 
 
 def filter_kv_indices_for_cp_rank(
-    kv_mgr: CommonKVManager, kv_indices: np.ndarray, index_slice: slice
+    kv_mgr: CommonKVManager,
+    kv_indices: np.ndarray,
+    index_slice: slice,
+    *,
+    total_pages: Optional[int] = None,
+    first_page: Optional[int] = None,
 ) -> Tuple[np.ndarray, slice]:
     """Filters kv_indices and index_slice for the current CP rank."""
-    total_pages = len(kv_indices)
+    if total_pages is None:
+        total_pages = len(kv_indices)
+
     cp_rank = kv_mgr.attn_cp_rank
     cp_size = kv_mgr.attn_cp_size
 
@@ -556,6 +567,7 @@ def filter_kv_indices_for_cp_rank(
         total_pages=total_pages,
         cp_rank=cp_rank,
         cp_size=cp_size,
+        first_page=first_page,
     )
 
     if rank_page_indices.size == 0:
