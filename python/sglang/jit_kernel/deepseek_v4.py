@@ -84,8 +84,9 @@ def _jit_topk_module() -> Module:
     return load_jit(
         make_name("topk"),
         *args,
-        cuda_files=["deepseek_v4/topk.cuh"],
-        cuda_wrappers=[("topk_transform", f"TopK512Kernel<{args}>::transform")],
+        cuda_files=["deepseek_v4/topk_v1.cuh"],
+        cuda_wrappers=[("topk_transform", f"TopKKernel<{args}>::transform")],
+        extra_cuda_cflags=["-DSGL_TOPK=512"],
     )
 
 

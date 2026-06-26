@@ -200,7 +200,11 @@ class _CustomBuildExt(musa_ext.BuildExtension):
                 subprocess.check_call(["git", "fetch", "--all"], cwd=repo_path)
                 subprocess.check_call(["git", "checkout", git_tag], cwd=repo_path)
 
-        if os.environ.get("SKIP_THIRD_PARTY", "0") == "1":
+        skip_third_party = (
+            os.environ.get("SKIP_THIRD_PARTY", "0") == "1"
+            or os.environ.get("SGLANG_MUSA_SKIP_THIRD_PARTY", "0") == "1"
+        )
+        if skip_third_party:
             print("Skipping third-party repositories cloning as requested.")
         else:
             clone_and_checkout(
@@ -445,7 +449,7 @@ ext_modules = [
 ]
 
 setup(
-    name="sgl-kernel",
+    name="sglang-kernel",
     version=_get_version(),
     packages=find_packages(where="python"),
     package_dir={"": "python"},

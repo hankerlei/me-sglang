@@ -6,8 +6,6 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import einops
 import torch
-
-from sglang.jit_kernel.deepseek_v4 import silu_and_mul_masked_post_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.base import (
@@ -48,13 +46,15 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-_is_musa = is_musa()
 
 # Imported only for the SGLANG_OPT_FIX_MEGA_MOE_MEMORY=False fallback path.
 if not (_is_npu or _is_hip) and _is_cuda:
     from sglang.jit_kernel.activation import silu_and_mul as _legacy_silu_and_mul
+elif _is_musa:
+    _silu_and_mul_musa = torch.nn.SwishGLU()
 else:
     _legacy_silu_and_mul = None
+    _silu_and_mul_musa = None
 
 
 _MASKED_GEMM_FAST_ACT = get_bool_env_var("SGLANG_MASKED_GEMM_FAST_ACT")
@@ -179,7 +179,7 @@ def _should_use_dsv4_musa_compact_prefill_deepgemm(
 
 # TODO(kaixih@nvidia): ideally we should merge this logic into
 # `fill_gateup_input_triton_kernel` to directly generate e8m0 scale.
-@torch.compile(disable=_is_hip or _is_npu)
+@torch.compile(disable=_is_hip or _is_npu or _is_musa)
 def _cast_to_e8m0_with_rounding_up(x: torch.Tensor) -> torch.Tensor:
     temp = x.to(torch.float32).view(torch.int32)
     exp = torch.bitwise_right_shift(temp, 23)
@@ -194,6 +194,11 @@ def _cast_to_e8m0_with_rounding_up(x: torch.Tensor) -> torch.Tensor:
 
 
 def copy_list_to_gpu_no_ce(arr: List[int]):
+    if _is_musa:
+        raise NotImplementedError(
+            "copy_list_to_gpu_no_ce uses CUDA copy-engine avoidance and is not "
+            "enabled for MUSA; use the MUSA compact prefill path instead."
+        )
     from sgl_kernel.elementwise import copy_to_gpu_no_ce
 
     tensor_cpu = torch.tensor(arr, dtype=torch.int32, device="cpu")
@@ -257,11 +262,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> DeepGemmRunnerOutput:
-        hidden_states = runner_input.hidden_states
+        weight_dtype = quant_info.w13_weight.dtype
+        if _is_musa and weight_dtype == torch.bfloat16:
+            raise NotImplementedError(
+                "MUSA BF16 DeepGEMM runner is not enabled in this merge; "
+                "keep using the existing MUSA MoE path or validate this branch first."
+            )
         if not runner_input.use_masked_gemm:
-            if hidden_states.dtype == torch.bfloat16:
-                # XXX(qndel)
-                1/0
+            if weight_dtype == torch.bfloat16:
                 hidden_states = self._run_bf16_contiguous_gemm(
                     runner_input, quant_info, running_state
                 )
@@ -270,9 +278,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     runner_input, quant_info, running_state
                 )
         else:
-            if hidden_states.dtype == torch.bfloat16:
-                # XXX(qndel)
-                1/0
+            if weight_dtype == torch.bfloat16:
                 hidden_states = self._run_masked_bf16_gemm(
                     runner_input, quant_info, running_state
                 )
@@ -323,9 +329,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            silu_and_mul(gateup_output.view(-1, N), down_input)
-        elif is_musa:
-            down_input = torch.nn.SwishGLU()(gateup_output.view(-1, N))
+            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+        else:
+            down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
 
         del gateup_output
 
@@ -350,7 +356,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
     ) -> torch.Tensor:
-        from sglang.jit_kernel.deepseek_v4 import silu_and_mul_contig_post_quant
+        if _is_musa:
+            from sglang.jit_kernel.deepseek_v4 import silu_and_mul_contig_post_quant
+        else:
+            from sglang.jit_kernel.dsv4 import silu_and_mul_contig_post_quant
         from sglang.srt.layers.moe.ep_moe.kernels import tma_align_input_scale
         from sglang.srt.layers.quantization.fp8_kernel import (
             create_per_token_group_quant_fp8_output_scale,
@@ -486,87 +495,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
         return down_output
 
-    def _run_masked_bf16_gemm(
-        self,
-        runner_input: DeepGemmRunnerInput,
-        quant_info: DeepGemmMoeQuantInfo,
-        running_state: dict,
-    ) -> torch.Tensor:
-        from sglang.srt.layers import deep_gemm_wrapper
-        from sglang.srt.layers.moe.ep_moe.kernels import silu_and_mul_masked_fwd
-
-        hidden_states = runner_input.hidden_states
-        masked_m = runner_input.masked_m
-        expected_m = runner_input.expected_m
-
-        w13_weight = quant_info.w13_weight
-        w2_weight = quant_info.w2_weight
-
-        hidden_states_device = running_state["hidden_states_device"]
-
-        num_groups, m, k = hidden_states.shape
-        n = w13_weight.size(1)
-        gateup_output = torch.empty(
-            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
-        )
-        deep_gemm_wrapper.grouped_gemm_nt_bf16_masked(
-            hidden_states,
-            w13_weight,
-            gateup_output,
-            masked_m,
-            expected_m,
-        )
-        dispose_tensor(hidden_states)
-
-        down_input = torch.empty(
-            (
-                gateup_output.shape[0],
-                gateup_output.shape[1],
-                gateup_output.shape[2] // 2,
-            ),
-            device=hidden_states_device,
-            dtype=torch.bfloat16,
-        )
-
-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
-        del gateup_output
-
-        # GroupGemm-1
-        n = w2_weight.shape[1]
-
-        down_output = torch.empty(
-            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
-        )
-
-        down_gemm_overlap_args = running_state.get("down_gemm_overlap_args", None)
-        if down_gemm_overlap_args is None:
-            gemm_overlap_args_dict = {}
-        else:
-            down_gemm_overlap_args.start_event.record()
-            max_block_n = (
-                160 if (_DEEPGEMM_ON_H20 and runner_input.expected_m <= 64) else 256
-            )
-            gemm_overlap_args_dict = {
-                "overlap_args": down_gemm_overlap_args,
-                "max_block_n": max_block_n,
-            }
-
-        deep_gemm_return_value = deep_gemm_wrapper.grouped_gemm_nt_bf16_masked(
-            down_input,
-            w2_weight,
-            down_output,
-            masked_m,
-            expected_m,
-            **gemm_overlap_args_dict,
-        )
-        meta_overlap_args = running_state.get("meta_overlap_args", None)
-        if meta_overlap_args is not None:
-            block_m, threshold = deep_gemm_return_value
-            meta_overlap_args["block_m"] = block_m
-            meta_overlap_args["threshold"] = threshold
-
-        return down_output
-
     def _run_masked_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
@@ -694,10 +622,76 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             **gemm_overlap_args_dict,
         )
         meta_overlap_args = running_state.get("meta_overlap_args", None)
-        if meta_overlap_args is not None:
+        # Returns (block_m, threshold) only with down-gemm overlap, else None;
+        # meta_overlap_args may be set without overlap, so guard the unpack.
+        if meta_overlap_args is not None and deep_gemm_return_value is not None:
             block_m, threshold = deep_gemm_return_value
             meta_overlap_args["block_m"] = block_m
             meta_overlap_args["threshold"] = threshold
+
+        return down_output
+
+    def _run_masked_bf16_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: DeepGemmMoeQuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        from sglang.srt.layers import deep_gemm_wrapper
+        from sglang.srt.layers.moe.ep_moe.kernels import silu_and_mul_masked_fwd
+
+        hidden_states = runner_input.hidden_states
+        masked_m = runner_input.masked_m
+        expected_m = runner_input.expected_m
+
+        w13_weight = quant_info.w13_weight
+        w2_weight = quant_info.w2_weight
+
+        hidden_states_device = running_state["hidden_states_device"]
+
+        # GroupGemm-0
+        num_groups, m, k = hidden_states.shape
+        n = w13_weight.size(1)
+        gateup_output = torch.empty(
+            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+        )
+        deep_gemm_wrapper.grouped_gemm_nt_bf16_masked(
+            hidden_states,
+            w13_weight,
+            gateup_output,
+            masked_m,
+            expected_m,
+        )
+        dispose_tensor(hidden_states)
+
+        down_input = torch.empty(
+            (
+                gateup_output.shape[0],
+                gateup_output.shape[1],
+                gateup_output.shape[2] // 2,
+            ),
+            device=hidden_states_device,
+            dtype=torch.bfloat16,
+        )
+
+        # Act
+        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        del gateup_output
+
+        # GroupGemm-1
+        n = w2_weight.shape[1]
+
+        down_output = torch.empty(
+            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+        )
+        deep_gemm_wrapper.grouped_gemm_nt_bf16_masked(
+            down_input,
+            w2_weight,
+            down_output,
+            masked_m,
+            expected_m,
+        )
+        # Note: BF16 masked gemm doesn't support overlap_args, so no return value unpack
 
         return down_output
 
@@ -739,6 +733,11 @@ def pre_permute_standard_to_deep_gemm(
     topk_weights, topk_ids = topk_weights, topk_ids
 
     # PreReorder
+    output_dtype = (
+        torch.bfloat16
+        if quant_info.w13_weight.dtype == torch.bfloat16
+        else torch.float8_e4m3fn
+    )
     masked_m, expected_m, src2dst, hidden_states, hidden_states_scale = (
         moe_ep_deepgemm_preprocess(
             topk_ids,
@@ -746,7 +745,7 @@ def pre_permute_standard_to_deep_gemm(
             hidden_states,
             runner_config.top_k,
             quant_info.block_shape,
-            output_dtype=torch.float8_e4m3fn if quant_info.use_fp8 else torch.bfloat16,
+            output_dtype=output_dtype,
         )
     )
 
@@ -1070,8 +1069,16 @@ def _varlen_deep_gemm_silu_mul_quant(
         dtype=torch.float8_e4m3fn,
     )
 
-    if envs.SGLANG_OPT_USE_JIT_EP_ACTIVATION.get():
-        assert N % 4 == 0 and G % 4 == 0
+    use_jit_ep_activation = envs.SGLANG_OPT_USE_JIT_EP_ACTIVATION.get()
+    if N % 4 != 0 or G % 4 != 0:
+        use_jit_ep_activation = False
+
+    if use_jit_ep_activation:
+        if _is_musa:
+            from sglang.jit_kernel.deepseek_v4 import silu_and_mul_masked_post_quant
+        else:
+            from sglang.jit_kernel.dsv4 import silu_and_mul_masked_post_quant
+
         packed_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         down_input_scale = torch.empty(
             (E, G // 4, N) if packed_ue8m0 else (E, N, G),

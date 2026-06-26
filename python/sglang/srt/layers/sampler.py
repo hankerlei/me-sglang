@@ -20,25 +20,19 @@ from sglang.srt.utils.common import (
     crash_on_warnings,
     get_bool_env_var,
     is_cuda,
+    is_hip,
     is_musa,
     is_npu,
 )
 
-if is_cuda() or is_musa():
-    if is_cuda():
-        from flashinfer.sampling import (
-            min_p_sampling_from_probs,
-            top_k_top_p_sampling_from_probs,
-        )
-    elif is_musa():
-        from sgl_kernel import (
-            min_p_sampling_from_probs,
-            top_k_top_p_sampling_from_probs,
-        )
-    from sgl_kernel import (
-        top_k_renorm_prob,
-        top_p_renorm_prob,
-    )
+_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+
+# The aiter greedy_sample kernel can return an out-of-range token id (== vocab_size,
+# e.g. 151666 for MiniCPM-V) for all-NaN / all -inf logit rows on ROCm, which decodes
+# to an empty string and breaks downstream consumers. Set this to 1 to fall back to
+# torch.argmax (which always returns a valid index). Default off so behavior is
+# unchanged elsewhere.
+_disable_aiter_greedy_sample = get_bool_env_var("SGLANG_DISABLE_AITER_GREEDY_SAMPLE")
 
 if is_npu():
     import torch_npu
@@ -51,6 +45,33 @@ SYNC_TOKEN_IDS_ACROSS_TP = get_bool_env_var("SYNC_TOKEN_IDS_ACROSS_TP")
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
 _CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], "Sampler"]] = {}
 _BUILT_IN_SAMPLING_BACKENDS = {"flashinfer", "pytorch", "ascend"}
+
+
+def _token_id_dtype() -> torch.dtype:
+    return torch.int64 if _is_musa else torch.int32
+
+
+def _get_flashinfer_sampling_ops():
+    if is_cuda():
+        from flashinfer.sampling import (
+            min_p_sampling_from_probs,
+            top_k_top_p_sampling_from_probs,
+        )
+    elif is_musa():
+        from sgl_kernel import (
+            min_p_sampling_from_probs,
+            top_k_top_p_sampling_from_probs,
+        )
+    else:
+        raise RuntimeError("flashinfer sampling backend requires CUDA or MUSA")
+    from sgl_kernel import top_k_renorm_prob, top_p_renorm_prob
+
+    return (
+        min_p_sampling_from_probs,
+        top_k_top_p_sampling_from_probs,
+        top_k_renorm_prob,
+        top_p_renorm_prob,
+    )
 
 
 class Sampler(nn.Module):
@@ -74,11 +95,9 @@ class Sampler(nn.Module):
         self, logits: torch.Tensor, sampling_info: SamplingBatchInfo
     ) -> torch.Tensor:
         """Apply custom logit processors and handle NaN detection."""
-        # Apply the custom logit processors if registered in the sampling info
         if sampling_info.has_custom_logit_processor:
             apply_custom_logit_processor(logits, sampling_info)
 
-        # Detect and handle NaN values in logits
         if self.use_nan_detection and torch.any(torch.isnan(logits)):
             logger.warning("Detected errors during sampling! NaN in the logits.")
             logits = torch.where(
@@ -123,6 +142,13 @@ class Sampler(nn.Module):
                 batch_next_token_ids = torch.empty(
                     [0], dtype=torch.int64, device=logits.device
                 )
+            elif _use_aiter and not _disable_aiter_greedy_sample:
+                from aiter import greedy_sample as _aiter_greedy_sample
+
+                batch_next_token_ids = torch.empty(
+                    logits.shape[0], device=logits.device, dtype=torch.int32
+                )
+                _aiter_greedy_sample(batch_next_token_ids, logits)
             else:
                 batch_next_token_ids = torch.argmax(logits, -1)
             if return_logprob:
@@ -155,7 +181,11 @@ class Sampler(nn.Module):
             if self.use_ascend_backend:
                 # Ascend backend: sample from logits directly.
                 batch_next_token_ids, logprobs = self._forward_ascend_backend(
-                    logits, sampling_info, simple_sampling_case, return_logprob
+                    logits,
+                    sampling_info,
+                    simple_sampling_case,
+                    return_logprob,
+                    positions,
                 )
             elif (
                 self.use_log_softmax_logprob
@@ -227,6 +257,12 @@ class Sampler(nn.Module):
         else:
             backend = get_global_server_args().sampling_backend
             if backend == "flashinfer":
+                (
+                    min_p_sampling_from_probs,
+                    top_k_top_p_sampling_from_probs,
+                    top_k_renorm_prob,
+                    top_p_renorm_prob,
+                ) = _get_flashinfer_sampling_ops()
                 assert (
                     sampling_info.sampling_seed is None
                 ), "Sampling seed is not supported for flashinfer backend"
@@ -242,7 +278,6 @@ class Sampler(nn.Module):
                         sampling_info.top_ks,
                         sampling_info.top_ps,
                         filter_apply_order="joint",
-                        check_nan=self.use_nan_detection,
                     )
             elif backend == "pytorch":
                 # A slower fallback implementation with torch native operations.
@@ -276,13 +311,14 @@ class Sampler(nn.Module):
         sampled_index = multinomial_with_seed(
             logprobs, sampling_info.sampling_seed, positions
         )
-        return sampled_index.view(-1).to(torch.int32)
+        return sampled_index.view(-1).to(_token_id_dtype())
 
     def _sample_from_logits(
         self,
         logits: torch.Tensor,
         sampling_info: SamplingBatchInfo,
         simple_sampling_case: bool,
+        positions: torch.Tensor,
     ) -> torch.Tensor:
         """Sample from temperature-scaled logits without softmax.
 
@@ -290,8 +326,14 @@ class Sampler(nn.Module):
         """
         if simple_sampling_case:
             probs = torch.softmax(logits, dim=-1)
-            batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
-            return batch_next_token_ids.to(torch.int32)
+            if sampling_info.sampling_seed is not None:
+                probabilities = probs.to(torch.float64).log_()
+                batch_next_token_ids = multinomial_with_seed(
+                    probabilities, sampling_info.sampling_seed, positions
+                ).view(-1)
+            else:
+                batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
+            return batch_next_token_ids.to(_token_id_dtype())
         else:
             assert (
                 self.use_ascend_backend
@@ -302,8 +344,10 @@ class Sampler(nn.Module):
                 sampling_info.top_ps,
                 sampling_info.min_ps,
                 sampling_info.need_min_p_sampling,
+                sampling_info.sampling_seed,
+                positions,
             )
-            return batch_next_token_ids.to(torch.int32)
+            return batch_next_token_ids.to(_token_id_dtype())
 
     def _forward_ascend_backend(
         self,
@@ -311,6 +355,7 @@ class Sampler(nn.Module):
         sampling_info: SamplingBatchInfo,
         simple_sampling_case: bool,
         return_logprob: bool,
+        positions: torch.Tensor,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Handle the full Ascend backend sampling path.
 
@@ -323,7 +368,7 @@ class Sampler(nn.Module):
         """
         logits.div_(sampling_info.temperatures)
         batch_next_token_ids = self._sample_from_logits(
-            logits, sampling_info, simple_sampling_case
+            logits, sampling_info, simple_sampling_case, positions
         )
         logprobs = None
         if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
@@ -507,8 +552,8 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         logprobs.log_()
         sampled_index = multinomial_with_seed(logprobs, sampling_seed, positions)
 
-    # int32 range is enough to represent the token ids
-    probs_idx = probs_idx.to(torch.int64)
+    # Upstream uses int32; MUSA keeps the existing int64 token id path.
+    probs_idx = probs_idx.to(_token_id_dtype())
     batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(-1)
     return batch_next_token_ids
 
@@ -519,6 +564,8 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     top_ps: torch.Tensor,
     min_ps: torch.Tensor,
     need_min_p_sampling: bool,
+    sampling_seed: Optional[torch.Tensor],
+    positions: torch.Tensor,
 ):
     """A top-k, top-p and min-p sampling implementation for ascend npu with torch_npu interface.
 
@@ -536,7 +583,17 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
             min_p_mask = probs_top_k_top_p < min_p_thresholds.view(-1, 1)
             probs_top_k_top_p.masked_fill_(min_p_mask, 0.0)
 
-        batch_next_token_ids = torch.multinomial(probs_top_k_top_p, num_samples=1)
+        if sampling_seed is None:
+            batch_next_token_ids = torch.multinomial(probs_top_k_top_p, num_samples=1)
+        else:
+            logprobs_top_k_top_p = probs_top_k_top_p.to(
+                torch.float64
+            )  # Using float64 for numerical stability
+            del probs_top_k_top_p
+            logprobs_top_k_top_p.log_()
+            batch_next_token_ids = multinomial_with_seed(
+                logprobs_top_k_top_p, sampling_seed, positions
+            )
     else:
         probs = torch.softmax(logits, dim=-1)
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
@@ -558,14 +615,22 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
             min_p_mask = probs_sort < min_p_thresholds.view(-1, 1)
             probs_sort.masked_fill_(min_p_mask, 0.0)
 
-        sampled_index = torch.multinomial(probs_sort, num_samples=1)
-        probs_idx = probs_idx.to(torch.int32)
+        if sampling_seed is None:
+            sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        else:
+            logprobs = probs_sort.to(
+                torch.float64
+            )  # Using float64 for numerical stability
+            del probs_sort
+            logprobs.log_()
+            sampled_index = multinomial_with_seed(logprobs, sampling_seed, positions)
+        probs_idx = probs_idx.to(_token_id_dtype())
         batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index)
 
     return batch_next_token_ids.view(-1)
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=is_npu() or _is_musa)
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:
@@ -625,7 +690,7 @@ def sampling_from_probs_torch(
         sampled_index = multinomial_with_seed(
             torch.log(probs), sampling_seed, positions
         )
-    batch_next_token_ids = sampled_index.view(-1).to(torch.int64)
+    batch_next_token_ids = sampled_index.view(-1).to(_token_id_dtype())
     return batch_next_token_ids
 
 

@@ -21,6 +21,8 @@
 
 #if defined(__CUDACC__) || defined(__MUSACC__)
 #include <sgl_kernel/utils.cuh>
+#elif defined(__HIPCC__)
+#include <sgl_kernel/utils.cuh>
 #endif
 
 namespace host {
@@ -86,6 +88,15 @@ struct _dtype_trait<bfloat16_t, void> {
 template <>
 struct _dtype_trait<fp8_e4m3_t, void> {
   static constexpr DLDataType value = DLDataType{DLDataTypeCode::kDLFloat8_e4m3fn, 8, 1};
+};
+#elif defined(__HIPCC__)
+template <>
+struct _dtype_trait<fp16_t> {
+  inline static constexpr DLDataType value = {.code = DLDataTypeCode::kDLFloat, .bits = 16, .lanes = 1};
+};
+template <>
+struct _dtype_trait<bf16_t> {
+  inline static constexpr DLDataType value = {.code = DLDataTypeCode::kDLBfloat, .bits = 16, .lanes = 1};
 };
 #endif
 

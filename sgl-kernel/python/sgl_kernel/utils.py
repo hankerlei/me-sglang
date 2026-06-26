@@ -41,9 +41,14 @@ def _to_tensor_scalar_tuple(x):
 
 @functools.lru_cache(maxsize=1)
 def is_arch_support_pdl() -> bool:
-    # Hopper arch's compute capability == 9.0
-    device = torch.cuda.current_device()
-    major, minor = torch.cuda.get_device_capability(device)
+    try:
+        device = torch.cuda.current_device()
+        major, minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+
     if is_musa():
         return major >= 4 and minor >= 3
+    if getattr(torch.version, "hip", None):
+        return False
     return major >= 9

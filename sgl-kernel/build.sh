@@ -46,6 +46,7 @@ echo "PYTHON_TAG:     ${PY_TAG}"
 echo "Output:         ${DIST_DIR}/"
 echo "Buildx cache:   ${BUILDX_CACHE_DIR}"
 echo "Builder:        ${BUILDER_NAME}"
+echo "CMAKE_EXTRA_ARGS:   ${CMAKE_EXTRA_ARGS:-}"
 echo "----------------------------------------"
 
 BUILD_ARGS=()

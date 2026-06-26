@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_musa
 
 if TYPE_CHECKING:
     pass
@@ -48,6 +48,10 @@ Some other notes:
     c4_sparse: means "compressed by 4" but only attend to top-512 tokens.
                all related length will be clipped to 512.
 """
+_LARGE_INDEXER_QUERY_THRESHOLD = 11673
+_is_musa = is_musa()
+
+
 def copy_metadata(
     *,
     src,
@@ -101,7 +105,12 @@ class PagedIndexerMetadata:
     topk_metadata: torch.Tensor = field(init=False, repr=False)
 
     def __post_init__(self):
-        if envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
+        if envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get() or (
+            envs.SGLANG_OPT_USE_AITER_INDEXER.get() and not _is_musa
+        ):
+            # MUSA currently uses the local TileLang/torch indexer path. Keep
+            # upstream DeepGEMM metadata available for non-MUSA, but do not
+            # import/call it on MUSA until that path is explicitly adapted.
             self.deep_gemm_metadata = None
         else:
             import deep_gemm
@@ -109,9 +118,15 @@ class PagedIndexerMetadata:
             use_jit_indexer = (
                 envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.get()
                 or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                or self.c4_seq_lens.numel() > _LARGE_INDEXER_QUERY_THRESHOLD
             )
             if use_jit_indexer:
-                from sglang.jit_kernel.deepseek_v4 import get_paged_mqa_logits_metadata
+                if _is_musa:
+                    from sglang.jit_kernel.deepseek_v4 import (
+                        get_paged_mqa_logits_metadata,
+                    )
+                else:
+                    from sglang.jit_kernel.dsv4 import get_paged_mqa_logits_metadata
             else:
                 from deep_gemm import get_paged_mqa_logits_metadata
 
@@ -126,7 +141,10 @@ class PagedIndexerMetadata:
 
             assert isinstance(self.deep_gemm_metadata, torch.Tensor)
 
-        from sglang.jit_kernel.deepseek_v4 import plan_topk_v2
+        if _is_musa:
+            from sglang.jit_kernel.deepseek_v4 import plan_topk_v2
+        else:
+            from sglang.jit_kernel.dsv4 import plan_topk_v2
 
         if envs.SGLANG_OPT_USE_TOPK_V2.get():
             self.topk_metadata = plan_topk_v2(self.c4_seq_lens)
@@ -148,16 +166,19 @@ class PagedIndexerMetadata:
         return self.page_table.shape[1] * self.c4_page_size
 
     def copy_(self, other: "PagedIndexerMetadata"):
-        if is_hip():
+        if is_hip() and not _is_musa:
             copy_fields = ["page_table", "c4_seq_lens"]
+            assign_fields = ["deep_gemm_metadata"]
         else:
             copy_fields = ["page_table", "c4_seq_lens", "deep_gemm_metadata"]
+            assign_fields = []
         copy_fields += ["topk_metadata"]
         copy_metadata(
             src=other,
             dst=self,
             check_eq_fields=["page_size"],
             copy_fields=copy_fields,
+            assign_fields=assign_fields,
         )
 
 

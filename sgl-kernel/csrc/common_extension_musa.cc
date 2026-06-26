@@ -283,6 +283,8 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
    */
   m.def("store_kv_cache(Tensor k_cache, Tensor v_cache, Tensor out_loc, Tensor k, Tensor v) -> ()");
   m.impl("store_kv_cache", &store_kv_cache);
+  m.def("weak_ref_tensor(Tensor tensor) -> Tensor");
+  m.impl("weak_ref_tensor", torch::kMUSA, &weak_ref_tensor);
 
   /*
    * From FlashInfer
@@ -305,8 +307,8 @@ TORCH_LIBRARY_EXPAND(sgl_kernel, m) {
   m.impl("top_p_renorm_probs", torch::kMUSA, &top_p_renorm_probs);
 
   m.def(
-      "top_p_sampling_from_probs(Tensor probs, Tensor output, Tensor? maybe_indices, Tensor? "
-      "maybe_top_p_arr, float top_p_val, bool deterministic, Generator? gen) -> ()");
+      "top_p_sampling_from_probs(Tensor probs, Tensor output, Tensor? maybe_indices, Tensor? maybe_top_p_arr, "
+      "float top_p_val, bool deterministic, Generator? gen) -> ()");
   m.impl("top_p_sampling_from_probs", torch::kMUSA, &top_p_sampling_from_probs);
 
   m.def(
