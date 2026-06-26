@@ -20,8 +20,6 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
-from sglang.jit_kernel.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
@@ -215,6 +213,11 @@ def _run_mega_routed(
 
     use_fp4_acts = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS.get()
     if use_fp4_acts:
+        if hidden_states.device.type == "musa":
+            raise NotImplementedError(
+                "MUSA Mega-MoE FP4 pre-dispatch is not adapted to the upstream "
+                "DeepGEMM mega_moe_pre_dispatch path yet."
+            )
         # FP4 path goes through DeepGEMM's mega_moe_pre_dispatch which
         # handles the E2M1 packing variant. The jit implementation
         # only emits FP8.
@@ -231,6 +234,13 @@ def _run_mega_routed(
             use_fp4_acts=True,
         )
     else:
+        if hidden_states.device.type == "musa":
+            raise NotImplementedError(
+                "MUSA Mega-MoE pre-dispatch is not adapted to the upstream "
+                "mega_moe_pre_dispatch JIT kernel yet."
+            )
+        from sglang.jit_kernel.dsv4 import mega_moe_pre_dispatch
+
         mega_moe_pre_dispatch(
             hidden_states,
             topk_ids_in,

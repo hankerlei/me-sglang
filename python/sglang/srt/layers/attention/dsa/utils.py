@@ -273,3 +273,18 @@ def dsa_use_prefill_cp(forward_batch, dsa_enable_prefill_cp=None):
         return True
     else:
         return False
+
+
+# ============================================================================
+# Deprecated aliases for backward compatibility with NSA naming
+# ============================================================================
+# These aliases allow existing code that imports from nsa.utils to continue
+# working. New code should use the DSA canonical names instead.
+
+is_nsa_enable_prefill_cp = is_dsa_enable_prefill_cp
+is_nsa_prefill_cp_in_seq_split = is_dsa_prefill_cp_in_seq_split
+is_nsa_prefill_cp_round_robin_split = is_dsa_prefill_cp_round_robin_split
+can_nsa_prefill_cp_round_robin_split = can_dsa_prefill_cp_round_robin_split
+nsa_cp_round_robin_split_data = dsa_cp_round_robin_split_data
+can_nsa_cp_split = can_dsa_cp_split
+nsa_use_prefill_cp = dsa_use_prefill_cp

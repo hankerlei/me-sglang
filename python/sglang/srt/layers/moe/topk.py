@@ -81,7 +81,6 @@ try:
 except ImportError:
     pass
 
-from sglang.jit_kernel.dsv4 import mask_topk_ids
 from sglang.srt.distributed import (
     get_moe_expert_parallel_rank,
     get_moe_expert_parallel_world_size,
@@ -1463,6 +1462,11 @@ def _mask_topk_ids_padded_region(
         return
     # TODO: let the kernel support other dtypes
     if (_is_cuda or _is_musa) and topk_ids.dtype == torch.int32:
+        if _is_musa:
+            from sglang.jit_kernel.deepseek_v4 import mask_topk_ids
+        else:
+            from sglang.jit_kernel.dsv4 import mask_topk_ids
+
         mask_topk_ids(topk_ids, num_token_non_padded)
     else:
         indices = torch.arange(0, topk_ids.shape[0], device=topk_ids.device)

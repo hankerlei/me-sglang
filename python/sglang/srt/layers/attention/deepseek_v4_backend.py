@@ -20,8 +20,11 @@ import torch.nn.functional as F
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.utils.common import is_musa, is_sm120_supported
 
-if envs.SGLANG_OPT_USE_COMPRESSOR_V2.get():
+_is_musa = is_musa()
+
+if envs.SGLANG_OPT_USE_COMPRESSOR_V2.get() and not _is_musa:
     # NOTE: should eventually be the only compressor backend
     from sglang.srt.layers.attention.dsv4.compressor_v2 import (
         CompressorBackendMixin,
@@ -65,7 +68,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.utils import ceil_align
-from sglang.srt.utils.common import is_musa, is_sm120_supported
 
 if TYPE_CHECKING:
     from sgl_kernel.flash_mla import FlashMLASchedMeta
@@ -73,7 +75,6 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-_is_musa = is_musa()
 _is_sm120 = (not _is_musa) and is_sm120_supported()
 logger = logging.getLogger(__name__)
 
@@ -94,11 +95,23 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
 
 
 def _create_flashmla_metadata():
+    # SM120 (Blackwell) path doesn't use FlashMLA scheduling metadata.
     if _is_sm120:
         return None
+    if _is_musa:
+        import flash_mla
+
+        return flash_mla.get_mla_metadata()[0]
+
     import sgl_kernel.flash_mla as flash_mla
 
-    return flash_mla.get_mla_metadata()[0]
+    # cache_seqlens=None returns an empty FlashMLASchedMeta placeholder in
+    # upstream wrappers; pass dummy args for builds whose signature requires it.
+    return flash_mla.get_mla_metadata(
+        cache_seqlens=None,
+        num_q_tokens_per_head_k=1,
+        num_heads_k=1,
+    )[0]
 
 
 def _create_dummy_paged_compress_data(compress_ratio: int):
@@ -367,7 +380,7 @@ class DSV4Metadata:
         maybe_copy_inplace(
             self.c4_compress_metadata, src=static_metadata.c4_compress_metadata
         )
-        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not _is_musa:
             # Online c128 prefill metadata may carry Python-side planner state,
             # so assign the freshly built per-replay object.
             self.c128_compress_metadata = static_metadata.c128_compress_metadata
@@ -580,8 +593,9 @@ class DeepseekV4AttnBackend(
                 # Online c128 uses a different planner that cannot be created in
                 # prefill cuda-graph mode. Keep c4 graph-friendly while matching
                 # c128's existing online path.
-                use_graph_plan = use_prefill_cuda_graph and not (
-                    compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+                use_graph_plan = use_prefill_cuda_graph and not _is_musa and not (
+                    compress_ratio == 128
+                    and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
                 )
                 if use_graph_plan:
                     return create_paged_compressor_data(
@@ -597,6 +611,7 @@ class DeepseekV4AttnBackend(
                         use_prefill_cuda_graph=True,
                         num_q_tokens=out_cache_loc.shape[0],
                     )
+                cpu_plan_use_cuda_graph = use_prefill_cuda_graph and _is_musa
                 return create_paged_compressor_data(
                     compress_ratio=compress_ratio,
                     is_prefill=True,
@@ -607,7 +622,7 @@ class DeepseekV4AttnBackend(
                     seq_lens_cpu=seq_lens_cpu,
                     extend_lens=extend_seq_lens,
                     extend_lens_cpu=extend_seq_lens_cpu,
-                    use_prefill_cuda_graph=use_graph_plan,
+                    use_prefill_cuda_graph=cpu_plan_use_cuda_graph,
                 )
 
         c4_compress_metadata = create(compress_ratio=4)
@@ -856,6 +871,12 @@ class DeepseekV4AttnBackend(
                 out_cache_loc = torch.zeros_like(seq_lens)
             elif bucket == _GraphBucket.TARGET_VERIFY:
                 out_cache_loc = torch.zeros(num_tokens, **self.cuda_int32_kwargs)
+            elif bucket == _GraphBucket.DRAFT_EXTEND:
+                out_cache_loc = forward_batch.out_cache_loc
+                if out_cache_loc is None:
+                    out_cache_loc = torch.zeros(
+                        num_tokens, device=self.device, dtype=torch.int64
+                    )
             else:
                 out_cache_loc = None
             actual_forward_mode = forward_batch.forward_mode
@@ -1308,9 +1329,13 @@ class DeepseekV4AttnBackend(
                     extra_indices.shape[-1] % 64 == 0
                 ), f"{extra_indices.shape=}'s last dimension is not aligned to 64"
 
-            if forward_batch.forward_mode.is_extend_without_speculative() and (
-                q.shape[0] > _LARGE_INDEXER_QUERY_THRESHOLD
-                or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+            if (
+                not _is_musa
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and (
+                    q.shape[0] > _LARGE_INDEXER_QUERY_THRESHOLD
+                    or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                )
             ):
                 return self._forward_prefill_sparse(
                     q=q,
@@ -1332,6 +1357,25 @@ class DeepseekV4AttnBackend(
                     k_cache=swa_k_cache,
                     head_dim_v=self.head_dim_v,
                     softmax_scale=self.softmax_scale,
+                    indices=swa_page_indices,
+                    topk_length=swa_topk_lengths,
+                    attn_sink=attn_sink,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices_in_kvcache=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )[0]
+            elif _is_musa:
+                import flash_mla
+
+                o = flash_mla.flash_mla_with_kvcache(
+                    q=q,
+                    k_cache=swa_k_cache,
+                    head_dim_v=self.head_dim_v,
+                    block_table=None,
+                    cache_seqlens=None,
+                    tile_scheduler_metadata=flashmla_metadata,
+                    softmax_scale=self.softmax_scale,
+                    is_fp8_kvcache=True,
                     indices=swa_page_indices,
                     topk_length=swa_topk_lengths,
                     attn_sink=attn_sink,
@@ -1382,6 +1426,12 @@ class DeepseekV4AttnBackend(
         indices. Chunk-invariant scaffolding lives in
         ``self.forward_metadata.sparse_prefill_cache``.
         """
+        if _is_musa:
+            raise NotImplementedError(
+                "MUSA keeps the external flash_mla path and does not use "
+                "sgl_kernel.flash_mla_sparse_fwd yet."
+            )
+
         from sgl_kernel.flash_mla import flash_mla_sparse_fwd
 
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).

@@ -14,6 +14,7 @@ from sglang.jit_kernel.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_musa
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -21,6 +22,10 @@ if TYPE_CHECKING:
 
 def _is_musa_tensor(tensor: torch.Tensor) -> bool:
     return tensor.device.type == "musa"
+
+
+def _use_online_compress() -> bool:
+    return envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not is_musa()
 
 
 def _env_enabled(name: str, default: str = "1") -> bool:
@@ -415,6 +420,12 @@ def topk_transform_512(
             )
             return
 
+        raise NotImplementedError(
+            "MUSA TopK JIT must use the MUSA-specific kernels. Enable "
+            "SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK512=1 for topk=512 or "
+            "SGLANG_DEEPSEEK_V4_MUSA_ENABLE_JIT_TOPK1024=1 for topk=1024."
+        )
+
     if out_page_indices.shape[1] == 512:
         module = _jit_topk_module()
     else:
@@ -429,6 +440,11 @@ _PLAN_METADATA_INTS_PER_BATCH = 4
 
 
 def plan_topk_v2(seq_lens: torch.Tensor, static_threshold: int = 0) -> torch.Tensor:
+    if _is_musa_tensor(seq_lens):
+        raise NotImplementedError(
+            "MUSA does not support upstream topk_v2 plan JIT yet; use the guarded "
+            "DSV4 indexer path with MUSA topk kernels instead."
+        )
     module = _jit_topk_v2_module(512)  # does not matter
     bs = seq_lens.shape[0]
     metadata = seq_lens.new_empty(bs + 1, _PLAN_METADATA_INTS_PER_BATCH)
@@ -444,6 +460,11 @@ def topk_transform_512_v2(
     page_size: int,
     metadata: torch.Tensor,
 ) -> None:
+    if _is_musa_tensor(scores):
+        raise NotImplementedError(
+            "MUSA does not support upstream topk_v2 transform JIT yet; use the "
+            "MUSA-specific topk_transform_512 path."
+        )
     module = _jit_topk_v2_module(out_page_indices.shape[1])
     bs = scores.shape[0]
     workspace = seq_lens.new_empty(bs, _WORKSPACE_INTS_PER_BATCH)
@@ -536,7 +557,7 @@ class CompressorPrefillPlan(NamedTuple):
         if (
             compress_ratio == 128
             and not _is_musa_device(device)
-            and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+            and _use_online_compress()
         ):
             return CompressorPrefillPlan._generate_online(
                 num_q_tokens=num_q_tokens,
@@ -797,7 +818,11 @@ def compress_forward(
         )
     assert plan.compress_ratio == compress_ratio, "Mismatched compress ratio in plan!"
     # Online c128: separate JIT module, fp32 state, no compile-time dtypes.
-    if compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+    if (
+        compress_ratio == 128
+        and _use_online_compress()
+        and not _is_musa_tensor(kv_score_input)
+    ):
         online_module = _jit_compress_128_online_module(head_dim=head_dim)
         F = online_module.decode if plan.is_decode else online_module.prefill
         F(kv_score_buffer, kv_score_input, out, ape, indices, *plan[1:], extra_data)
@@ -886,7 +911,7 @@ def compress_fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
 ) -> None:
-    if _is_musa_tensor(kv) and _musa_tilelang_compress_enabled() and _musa_tilelang_rope_enabled():
+    if _is_musa_tensor(kv):
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
             compress_fused_norm_rope_inplace_musa,
             compress_fused_norm_rope_prefill_inplace_musa,
@@ -931,7 +956,7 @@ def fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
-    if _is_musa_tensor(kv) and _musa_tilelang_rope_enabled():
+    if _is_musa_tensor(kv):
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import fused_norm_rope_inplace_musa
 
         fused_norm_rope_inplace_musa(kv, weight, eps, freq_cis, positions)
@@ -957,7 +982,7 @@ def fused_rope(
     positions: torch.Tensor,
     inverse: bool = False,
 ) -> None:
-    if _is_musa_tensor(q) and _musa_tilelang_rope_enabled():
+    if _is_musa_tensor(q):
         from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import fused_rope_musa
 
         fused_rope_musa(q, k, freqs_cis, positions, inverse)
@@ -1214,8 +1239,13 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
-    if _is_musa_tensor(input) and _musa_swiglu_quant_enabled():
-        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import silu_and_mul_clamp_musa
+    if _is_musa_tensor(input):
+        try:
+            from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import silu_and_mul_clamp_musa
+        except (ImportError, AttributeError):
+            module = _jit_silu_and_mul_clamp_tmp_module(input.dtype)
+            module.run(input, output, float(swiglu_limit))
+            return
 
         silu_and_mul_clamp_musa(input, output, swiglu_limit)
         return
@@ -1248,6 +1278,12 @@ def silu_and_mul_masked_post_quant(
     # TileKernels opt-in packs expert rows via bool-mask indexing, which lowers
     # to aten::nonzero on MUSA and adds D2H count syncs in EP decode.
 
+    if _is_musa_tensor(input) and swizzle:
+        raise NotImplementedError(
+            "MUSA masked SwiGLU post-quant swizzle path is not adapted yet; "
+            "disable the upstream swizzle feature before enabling this path."
+        )
+
     apply_swiglu_limit = swiglu_limit is not None
     if swizzle:
         module = _jit_silu_mul_quant_varlen_module(
@@ -1278,21 +1314,45 @@ def silu_and_mul_contig_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
-    if _is_musa_tensor(input) and _musa_swiglu_quant_enabled():
-        from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
-            silu_and_mul_contig_post_quant_musa,
+    if _is_musa_tensor(input):
+        if _musa_swiglu_quant_enabled():
+            try:
+                from sglang.srt.hardware_backend.layers.deepseek_v4_musa_ops import (
+                    silu_and_mul_contig_post_quant_musa,
+                )
+            except (ImportError, AttributeError):
+                pass
+            else:
+                silu_and_mul_contig_post_quant_musa(
+                    input,
+                    output,
+                    output_scale,
+                    quant_group_size,
+                    scale_ue8m0,
+                    transposed,
+                    swiglu_limit,
+                    swizzle,
+                )
+                return
+
+        gate, up = input.chunk(2, dim=-1)
+        if swiglu_limit is not None:
+            gate = torch.clamp(gate, max=swiglu_limit)
+            up = torch.clamp(up, min=-swiglu_limit, max=swiglu_limit)
+        down_input = torch.nn.functional.silu(gate) * up
+        from sglang.srt.layers.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
         )
 
-        silu_and_mul_contig_post_quant_musa(
-            input,
-            output,
-            output_scale,
+        quant, scale = sglang_per_token_group_quant_fp8(
+            down_input.contiguous(),
             quant_group_size,
-            scale_ue8m0,
-            transposed,
-            swiglu_limit,
-            swizzle,
+            column_major_scales=transposed,
+            scale_tma_aligned=transposed,
+            scale_ue8m0=scale_ue8m0,
         )
+        output.copy_(quant)
+        output_scale.copy_(scale)
         return
 
     apply_swiglu_limit = swiglu_limit is not None
@@ -1318,6 +1378,10 @@ def mega_moe_pre_dispatch(
     buf_topk_weights: torch.Tensor,
     quant_group_size: int = 32,
 ) -> None:
+    if _is_musa_tensor(x):
+        raise NotImplementedError(
+            "MUSA Mega-MoE pre-dispatch is not adapted to the upstream JIT kernel yet."
+        )
     module = _jit_mega_moe_pre_dispatch_module(quant_group_size)
     module.run(
         x,

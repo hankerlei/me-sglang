@@ -103,6 +103,11 @@ def _jit_silu_and_mul_clamp_module(dtype: torch.dtype):
 
 
 def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
+    if topk_ids.device.type == "musa":
+        from sglang.jit_kernel.deepseek_v4 import mask_topk_ids as mask_topk_ids_musa
+
+        return mask_topk_ids_musa(topk_ids, num_token_non_padded)
+
     return _jit_mask_topk_module().run(topk_ids, num_token_non_padded)
 
 
@@ -114,6 +119,18 @@ def hash_topk(
     routed_scaling_factor: float = 1.0,
     scoring_func: str = "sqrtsoftplus",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if router_logits.device.type == "musa":
+        from sglang.jit_kernel.deepseek_v4 import hash_topk as hash_topk_musa
+
+        return hash_topk_musa(
+            router_logits,
+            input_ids,
+            tid2eid,
+            num_fused_shared_experts,
+            routed_scaling_factor,
+            scoring_func,
+        )
+
     assert scoring_func == "sqrtsoftplus"
     if is_hip_runtime():
         from sglang.jit_kernel.triton.hash_topk import hash_topk_triton
@@ -158,6 +175,11 @@ def mega_moe_pre_dispatch(
     buf_topk_weights: torch.Tensor,
     quant_group_size: int = 32,
 ) -> None:
+    if x.device.type == "musa":
+        raise NotImplementedError(
+            "MUSA Mega-MoE pre-dispatch is not adapted to the upstream DSV4 JIT kernel yet."
+        )
+
     module = _jit_mega_moe_pre_dispatch_module(quant_group_size)
     module.run(
         x,
@@ -175,6 +197,11 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
+    if input.device.type == "musa":
+        from sglang.jit_kernel.deepseek_v4 import silu_and_mul_clamp as silu_and_mul_clamp_musa
+
+        return silu_and_mul_clamp_musa(input, output, swiglu_limit)
+
     module = _jit_silu_and_mul_clamp_module(input.dtype)
     module.run(input, output, float(swiglu_limit))
 
@@ -191,6 +218,24 @@ def silu_and_mul_masked_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
+    if input.device.type == "musa":
+        from sglang.jit_kernel.deepseek_v4 import (
+            silu_and_mul_masked_post_quant as silu_and_mul_masked_post_quant_musa,
+        )
+
+        return silu_and_mul_masked_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            masked_m,
+            scale_ue8m0,
+            topk,
+            transposed,
+            swiglu_limit,
+            swizzle,
+        )
+
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_varlen_module(
         quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit
@@ -216,6 +261,22 @@ def silu_and_mul_contig_post_quant(
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
 ) -> None:
+    if input.device.type == "musa":
+        from sglang.jit_kernel.deepseek_v4 import (
+            silu_and_mul_contig_post_quant as silu_and_mul_contig_post_quant_musa,
+        )
+
+        return silu_and_mul_contig_post_quant_musa(
+            input,
+            output,
+            output_scale,
+            quant_group_size,
+            scale_ue8m0,
+            transposed,
+            swiglu_limit,
+            swizzle,
+        )
+
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_contig_module(
         quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit

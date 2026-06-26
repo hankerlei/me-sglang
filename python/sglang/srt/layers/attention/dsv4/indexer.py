@@ -12,7 +12,6 @@ import triton.language as tl
 from sglang.jit_kernel.deepseek_v4 import (
     fused_rope,
     topk_transform_512,
-    topk_transform_512_v2,
 )
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
@@ -23,7 +22,7 @@ from sglang.srt.layers.attention.nsa.triton_kernel import act_quant
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.utils import add_prefix, is_hip
+from sglang.srt.utils import add_prefix, is_hip, is_musa
 from sglang.srt.utils.common import is_sm120_supported
 
 if TYPE_CHECKING:
@@ -35,6 +34,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+
+_is_musa = is_musa()
 
 if is_hip():
     FP8_DTYPE = torch.float8_e4m3fnuz
@@ -626,7 +627,13 @@ class C4IndexerBackendMixin:
                 indexer_metadata.c4_page_size,
                 raw_indices,
             )
-        elif envs.SGLANG_OPT_USE_TOPK_V2.get() and raw_indices is None:
+        elif (
+            not _is_musa
+            and envs.SGLANG_OPT_USE_TOPK_V2.get()
+            and raw_indices is None
+        ):
+            from sglang.jit_kernel.deepseek_v4 import topk_transform_512_v2
+
             topk_transform_512_v2(
                 logits,
                 c4_seq_lens,

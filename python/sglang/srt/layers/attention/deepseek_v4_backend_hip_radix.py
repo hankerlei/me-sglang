@@ -85,7 +85,11 @@ def _create_flashmla_metadata():
         return None
     import sgl_kernel.flash_mla as flash_mla
 
-    return flash_mla.get_mla_metadata()[0]
+    return flash_mla.get_mla_metadata(
+        cache_seqlens=None,
+        num_q_tokens_per_head_k=1,
+        num_heads_k=1,
+    )[0]
 
 
 def _create_dummy_paged_compress_data(compress_ratio: int):

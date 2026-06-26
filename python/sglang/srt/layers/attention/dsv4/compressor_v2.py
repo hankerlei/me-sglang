@@ -12,6 +12,9 @@ from sglang.jit_kernel.dsv4 import (
 )
 from sglang.jit_kernel.utils import is_hip_runtime
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_musa
+
+_is_musa = is_musa()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -303,7 +306,11 @@ def _compress_forward_c128_triton(
 
 def _use_online_compress(compress_ratio: int) -> bool:
     """Online state-pool path is c128-only."""
-    return compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+    return (
+        compress_ratio == 128
+        and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+        and not _is_musa
+    )
 
 
 def _extract_positions_from_plan(

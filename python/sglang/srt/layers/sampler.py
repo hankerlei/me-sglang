@@ -77,7 +77,9 @@ def _get_flashinfer_sampling_ops():
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
-        self.use_nan_detection = get_global_server_args().enable_nan_detection
+        self.use_nan_detection = getattr(
+            get_global_server_args(), "enable_nan_detection", False
+        )
         self.tp_sync_group = get_tp_group().device_group
         if is_dp_attention_enabled():
             self.tp_sync_group = get_attention_tp_group().device_group

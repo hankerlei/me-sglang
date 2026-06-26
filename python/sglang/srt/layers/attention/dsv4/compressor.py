@@ -23,6 +23,9 @@ from sglang.srt.layers.dp_attention import get_attention_cp_size
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.cp_utils import cp_all_gather_rerange_output
+from sglang.srt.utils import is_musa
+
+_is_musa = is_musa()
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
 )
@@ -87,7 +90,11 @@ class CompressorBackendMixin:
         if is_paged:
             metadata = self.get_paged_compress_metadata(compress_ratio)
             coff = 2 if is_overlap_compress(compress_ratio) else 1
-            if compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+            if (
+                compress_ratio == 128
+                and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+                and not _is_musa
+            ):
                 kv_score_buffer = kv_score_buffer.view(-1, 1, head_dim * 3)
             else:
                 last_dim = 2 * head_dim * coff

@@ -24,7 +24,7 @@ import os
 from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
 import tqdm
@@ -165,6 +165,8 @@ def _allocate_decode_buffers(
     max_bs: int,
     max_num_token: int,
     hidden_size: int,
+    pp_proxy_hidden_size: Optional[int],
+    pp_proxy_tensor_names: Optional[Tuple[str, ...]],
     vocab_size: int,
     dtype: torch.dtype,
     dp_size: int,
@@ -207,15 +209,26 @@ def _allocate_decode_buffers(
 
         if pp_size > 1:
             # mHC (e.g. DSV4) flattens residual into hidden_states (size = hc_hidden_size).
-            is_mhc = hc_hidden_size is not None
-            hs = hc_hidden_size if is_mhc else hidden_size
-            pp_proxy_tensors = {
-                "hidden_states": torch.zeros((max_bs, hs), dtype=dtype),
-            }
-            if not is_mhc:
-                pp_proxy_tensors["residual"] = torch.zeros(
-                    (max_bs, hidden_size), dtype=dtype
+            if pp_proxy_hidden_size is not None or pp_proxy_tensor_names is not None:
+                proxy_hidden_size = pp_proxy_hidden_size or hidden_size
+                proxy_tensor_names = pp_proxy_tensor_names or (
+                    "hidden_states",
+                    "residual",
                 )
+                pp_proxy_tensors = {
+                    name: torch.zeros((max_bs, proxy_hidden_size), dtype=dtype)
+                    for name in proxy_tensor_names
+                }
+            else:
+                is_mhc = hc_hidden_size is not None
+                hs = hc_hidden_size if is_mhc else hidden_size
+                pp_proxy_tensors = {
+                    "hidden_states": torch.zeros((max_bs, hs), dtype=dtype),
+                }
+                if not is_mhc:
+                    pp_proxy_tensors["residual"] = torch.zeros(
+                        (max_bs, hidden_size), dtype=dtype
+                    )
         else:
             pp_proxy_tensors = None
 

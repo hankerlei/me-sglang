@@ -18,13 +18,14 @@ from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import ceil_div, is_hip
+from sglang.srt.utils import ceil_div, is_hip, is_musa
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_musa = is_musa()
 
-ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+ONLINE_C128 = not (_is_hip or _is_musa) and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
 
 def get_compress_state_ring_size(

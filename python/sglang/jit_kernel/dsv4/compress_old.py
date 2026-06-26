@@ -11,11 +11,16 @@ from sglang.jit_kernel.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_musa
 
 from .utils import make_name
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+
+def _use_online_compress() -> bool:
+    return envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() and not is_musa()
 
 
 @cache_once
@@ -118,7 +123,7 @@ class CompressorPrefillPlan(NamedTuple):
         # Online c128 keeps the same NamedTuple shape (compress_plan, write_plan)
         # so call sites that splat `*plan[1:]` continue to work, but the C++
         # plan struct semantics differ (last-token coords + window_len).
-        if compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+        if compress_ratio == 128 and _use_online_compress():
             return CompressorPrefillPlan._generate_online(
                 num_q_tokens=num_q_tokens,
                 seq_lens=seq_lens,
@@ -252,7 +257,7 @@ def compress_forward(
         )
     assert plan.compress_ratio == compress_ratio, "Mismatched compress ratio in plan!"
     # Online c128: separate JIT module, fp32 state, no compile-time dtypes.
-    if compress_ratio == 128 and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
+    if compress_ratio == 128 and _use_online_compress():
         online_module = _jit_compress_128_online_module(head_dim=head_dim)
         F = online_module.decode if plan.is_decode else online_module.prefill
         F(kv_score_buffer, kv_score_input, out, ape, indices, *plan[1:], extra_data)
