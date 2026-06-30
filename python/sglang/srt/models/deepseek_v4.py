@@ -650,6 +650,8 @@ class MQALayer(nn.Module):
                     )
             elif positions is None:
                 apply_rotary_emb_triton(q[..., -self.qk_rope_head_dim :], self.freqs_cis)
+            if q_out is not None:
+                q_out.copy_(q)
             return q
 
         if q_out is None:
