@@ -1149,13 +1149,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
             else:
                 setattr(self, "_original_batch_size", self.batch_size)
-                if (
-                    self.spec_info is not None
-                    and self.spec_info.num_tokens_per_batch != 0
+                if self.spec_info is not None and (
+                    getattr(self.spec_info, "num_tokens_per_batch", None) != 0
                 ):
-                    bs = self.batch_size = (
-                        num_tokens // self.spec_info.num_tokens_per_req
+                    num_tokens_per_req = getattr(
+                        self.spec_info, "num_tokens_per_req", None
                     )
+                    if num_tokens_per_req is None or num_tokens_per_req <= 0:
+                        num_tokens_per_req, _ = (
+                            self.spec_info.get_spec_adjust_token_coefficient()
+                        )
+                    if num_tokens_per_req > 0:
+                        bs = self.batch_size = num_tokens // num_tokens_per_req
+                    else:
+                        bs = self.batch_size = num_tokens
                 else:
                     bs = self.batch_size = num_tokens
         elif self.forward_mode.is_extend():
