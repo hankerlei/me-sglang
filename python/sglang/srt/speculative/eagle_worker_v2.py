@@ -1320,15 +1320,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._mamba_verify_update(batch, accept_lens, accept_index, bs)
 
         if hasattr(attn_backend, "update_c128_online_state_after_mtp_verify"):
-            accepted_kv_score_indices_per_req_cpu = [
-                [int(idx) for idx in row if idx != -1]
-                for row in accept_index.cpu().tolist()
-            ]
             attn_backend.update_c128_online_state_after_mtp_verify(
                 model=self.target_worker.model_runner.model,
                 req_pool_indices=batch.req_pool_indices,
                 seq_lens_pre_verify=seq_lens_pre_verify,
-                accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
+                accept_index=accept_index,
             )
 
         if not batch.forward_mode.is_idle():

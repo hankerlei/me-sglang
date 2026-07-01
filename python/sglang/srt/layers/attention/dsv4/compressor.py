@@ -370,6 +370,10 @@ def create_paged_compressor_data(
         swa_loc = token_to_kv_pool.translate_loc_from_full_to_swa(loc)
         swa_pages = swa_loc // swa_page_size
         state_loc = swa_pages * ring_size + swa_loc % ring_size
+        # Online c128 (ring_size=1): one state slot per SWA page, same index as PD
+        # transfer. Offline ring buffers fold via // compress_ratio.
+        if ring_size == 1:
+            return state_loc.to(torch.int32)
         return (state_loc // compress_ratio).to(torch.int32)
 
     is_overlap = is_overlap_compress(compress_ratio)

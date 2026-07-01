@@ -3011,9 +3011,9 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                 if loc_valid:
                     page_idx, token_offset = page_index_and_offset(loc)
                     page_idx_i64 = T.Cast("int64", page_idx)
-                    token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
-                    token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast(
-                        "int64", 4
+                    token_k_byte_offset_i64 = T.Cast("int64", token_offset * head_dim + elem_base)
+                    token_scale_offset_u32_i64 = T.Cast(
+                        "int64", page_size * head_dim // 4 + token_offset
                     )
 
                     scale = T.max(local_amax[0], 1.0e-4) / 448.0
@@ -3026,7 +3026,7 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                         T.clamp(vals[2] * inv_scale, -448.0, 448.0),
                         T.clamp(vals[3] * inv_scale, -448.0, 448.0),
                     )
-                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed)
+                    T.stg32(cache_u8[page_idx_i64, token_k_byte_offset_i64], packed)
                     if lane == 0:
                         cache_u32[
                             page_idx_i64,
@@ -3201,8 +3201,9 @@ def _tilelang_pack_store_indexer_cache_prefill_x8_kernel(
     head_dim = 128
     scale_bytes = 4
     row_bytes = head_dim + scale_bytes
-    threads = tokens_per_cta * 16
-    values_per_lane = 8
+    threads_per_token = 32
+    values_per_lane = 4
+    threads = tokens_per_cta * threads_per_token
     page_size_is_pow2 = page_size > 0 and (page_size & (page_size - 1)) == 0
     page_size_shift = page_size.bit_length() - 1 if page_size_is_pow2 else 0
     page_size_mask = page_size - 1
@@ -3239,10 +3240,9 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
     ):
         with T.Kernel(T.ceildiv(num_tokens, tokens_per_cta), threads=threads, prelude=prelude) as block_id:
             tx = T.get_thread_binding()
-            warp = tx // 32
-            half_warp = (tx % 32) // 16
-            lane = tx % 16
-            token_id = block_id * tokens_per_cta + warp * 2 + half_warp
+            lane = tx % threads_per_token
+            warp = tx // threads_per_token
+            token_id = block_id * tokens_per_cta + warp
             elem_base = lane * values_per_lane
             valid = token_id < num_tokens
 
@@ -3260,22 +3260,21 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                     vals[vec] = T.Cast("float32", input_storage[input_base_i64 + T.Cast("int64", vec)])
                     local_amax[0] = T.max(local_amax[0], abs_f32(vals[vec]))
 
-                for stage in T.unroll(4):
-                    local_amax[0] = T.max(local_amax[0], T.shfl_xor(local_amax[0], T.int32(1) << stage))
+                local_amax[0] = T.warp_reduce_max(local_amax[0])
 
                 loc = indices[token_id]
                 loc_valid = loc >= 0 and T.Cast("int64", loc) < T.Cast("int64", num_pages * page_size)
                 if loc_valid:
                     page_idx, token_offset = page_index_and_offset(loc)
                     page_idx_i64 = T.Cast("int64", page_idx)
-                    token_byte_offset_i64 = T.Cast("int64", token_offset * row_bytes + elem_base)
-                    token_scale_offset_u32_i64 = T.Cast("int64", token_offset * row_bytes + head_dim) // T.Cast(
-                        "int64", 4
+                    token_k_byte_offset_i64 = T.Cast("int64", token_offset * head_dim + elem_base)
+                    token_scale_offset_u32_i64 = T.Cast(
+                        "int64", page_size * head_dim // 4 + token_offset
                     )
 
                     scale = T.max(local_amax[0], 1.0e-4) / 448.0
                     inv_scale = 1.0 / scale
-                    packed0 = T.call_extern(
+                    packed = T.call_extern(
                         "uint32",
                         "tl_dsv4_pack_fp8x4_e4m3_u32",
                         T.clamp(vals[0] * inv_scale, -448.0, 448.0),
@@ -3283,16 +3282,7 @@ __device__ __forceinline__ uint32_t tl_dsv4_pack_fp8x4_e4m3_u32(float x0, float 
                         T.clamp(vals[2] * inv_scale, -448.0, 448.0),
                         T.clamp(vals[3] * inv_scale, -448.0, 448.0),
                     )
-                    packed1 = T.call_extern(
-                        "uint32",
-                        "tl_dsv4_pack_fp8x4_e4m3_u32",
-                        T.clamp(vals[4] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[5] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[6] * inv_scale, -448.0, 448.0),
-                        T.clamp(vals[7] * inv_scale, -448.0, 448.0),
-                    )
-                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64], packed0)
-                    T.stg32(cache_u8[page_idx_i64, token_byte_offset_i64 + 4], packed1)
+                    T.stg32(cache_u8[page_idx_i64, token_k_byte_offset_i64], packed)
                     if lane == 0:
                         cache_u32[
                             page_idx_i64,

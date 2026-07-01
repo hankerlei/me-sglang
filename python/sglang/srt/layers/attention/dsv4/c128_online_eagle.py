@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, TYPE_CHECKING
+from typing import Optional, Tuple, TYPE_CHECKING
 
 import torch
 
@@ -29,32 +29,62 @@ def cache_c128_verify_kv_score(
     attn_backend.c128_verify_kv_score_by_layer[layer_id] = kv_score
 
 
-def _online_state_index(
+def _flatten_accept_index_for_replay(
+    accept_index: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens_pre_verify: torch.Tensor,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Flatten EAGLE ``accept_index`` into GPU replay rows without D2H."""
+    bs, ncols = accept_index.shape
+    device = accept_index.device
+    flat = accept_index.reshape(-1)
+    valid = flat >= 0
+    flat_indices = flat[valid]
+    if flat_indices.numel() == 0:
+        return None
+
+    req_rows = (
+        torch.arange(bs, device=device, dtype=torch.int64)
+        .unsqueeze(1)
+        .expand(-1, ncols)
+        .reshape(-1)[valid]
+    )
+    valid_2d = accept_index >= 0
+    steps = (valid_2d.cumsum(dim=1) - 1).reshape(-1)[valid]
+    req_pool_gathered = req_pool_indices[req_rows]
+    seq_lens = seq_lens_pre_verify[req_rows] + steps + 1
+    return flat_indices, req_pool_gathered, seq_lens
+
+
+def _online_state_index_batch(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
-    req_pool_index: int,
-    seq_len: int,
-) -> int:
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> torch.Tensor:
     swa_page_size = token_to_kv_pool.swa_page_size
     ring_size = token_to_kv_pool.get_ring_size(compress_ratio=128)
-    position = max(seq_len - 1, 0) // 128 * 128
-    loc = req_to_token[req_pool_index, position]
-    swa_loc = token_to_kv_pool.translate_loc_from_full_to_swa(loc.unsqueeze(0))[0]
+    position = (seq_lens - 1).clamp(min=0) // 128 * 128
+    loc = req_to_token[req_pool_indices, position]
+    swa_loc = token_to_kv_pool.translate_loc_from_full_to_swa(loc)
     swa_pages = swa_loc // swa_page_size
     state_loc = swa_pages * ring_size + swa_loc % ring_size
-    return int((state_loc // 128).item())
+    # ring_size=1: state_loc is the SWA page index (matches PD state transfer).
+    if ring_size == 1:
+        return state_loc
+    return state_loc // 128
 
 
-def _store_c128_compressed_kv(
+def _store_c128_compressed_kv_batch(
     *,
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     layer_id: int,
-    req_pool_index: int,
-    seq_len: int,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
     compressed_kv: torch.Tensor,
 ) -> None:
-    raw_loc = req_to_token[req_pool_index, seq_len - 1]
+    raw_loc = req_to_token[req_pool_indices, seq_lens - 1]
     c128_loc = (raw_loc // 128).to(torch.int32)
     if envs.SGLANG_OPT_USE_FUSED_STORE_CACHE.get():
         token_to_kv_pool.set_extra_key_buffer_fused(
@@ -71,6 +101,73 @@ def _store_c128_compressed_kv(
         token_to_kv_pool.set_extra_key_buffer(layer_id, c128_loc, pack)
 
 
+def _replay_c128_online_decode_batch_for_layer(
+    *,
+    token_to_kv_pool: DeepSeekV4TokenToKVPool,
+    req_to_token: torch.Tensor,
+    layer_id: int,
+    kv_scores: torch.Tensor,
+    state_buffer: torch.Tensor,
+    ape: torch.Tensor,
+    head_dim: int,
+    flat_indices: torch.Tensor,
+    req_pool_gathered: torch.Tensor,
+    seq_lens: torch.Tensor,
+    compressor,
+) -> None:
+    # Online c128 state for a SWA page must be updated in token order. The batched
+    # triton launch runs one program per token in parallel, so concurrent accepts
+    # within the same 128-chunk race on the same state slot.
+    order = torch.lexsort((seq_lens, req_pool_gathered))
+    flat_indices = flat_indices[order]
+    req_pool_gathered = req_pool_gathered[order]
+    seq_lens = seq_lens[order]
+
+    out_buf = kv_scores.new_empty(1, head_dim)
+    for i in range(flat_indices.shape[0]):
+        state_index = _online_state_index_batch(
+            token_to_kv_pool,
+            req_to_token,
+            req_pool_gathered[i : i + 1],
+            seq_lens[i : i + 1],
+        )
+        c128_online_decode_triton(
+            state_buffer,
+            kv_scores[flat_indices[i : i + 1]],
+            out_buf,
+            ape,
+            state_index.to(torch.int32),
+            seq_lens[i : i + 1].to(torch.int32),
+            head_dim,
+            disable_state_update=False,
+        )
+        if int(seq_lens[i].item()) % 128 != 0:
+            continue
+
+        kv_out = out_buf.clone()
+        rope_plan = CompressorDecodePlan(
+            128,
+            seq_lens[i : i + 1].to(torch.int32),
+        )
+        compress_fused_norm_rope_inplace(
+            kv_out,
+            compressor.norm.weight,
+            compressor.norm.variance_epsilon,
+            compressor.freqs_cis,
+            rope_plan,
+        )
+        if compressor.rotate:
+            kv_out = rotate_activation(kv_out)
+        _store_c128_compressed_kv_batch(
+            token_to_kv_pool=token_to_kv_pool,
+            req_to_token=req_to_token,
+            layer_id=layer_id,
+            req_pool_indices=req_pool_gathered[i : i + 1],
+            seq_lens=seq_lens[i : i + 1],
+            compressed_kv=kv_out,
+        )
+
+
 def update_c128_online_state_after_mtp_verify(
     *,
     attn_backend: DeepseekV4AttnBackend,
@@ -78,13 +175,13 @@ def update_c128_online_state_after_mtp_verify(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
     seq_lens_pre_verify: torch.Tensor,
-    accepted_kv_score_indices_per_req_cpu: List[List[int]],
+    accept_index: torch.Tensor,
 ) -> None:
     """Replay online c128 decode updates for accepted verify tokens (topk=1).
 
-    ``accepted_kv_score_indices_per_req_cpu`` must list the global flat rows in
-    the cached verify ``kv_score`` tensor (same layout as ``accept_index`` in
-    EAGLE verify), in commit order including the bonus token.
+    ``accept_index`` has shape ``[bs, spec_steps + 1]`` with global flat rows into
+    the cached verify ``kv_score`` tensor (same layout as EAGLE verify output).
+    Valid entries are ``>= 0``; ``-1`` marks padding after the last accepted token.
     """
     if not envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get():
         return
@@ -92,10 +189,17 @@ def update_c128_online_state_after_mtp_verify(
     if not kv_cache:
         return
 
+    batch = _flatten_accept_index_for_replay(
+        accept_index, req_pool_indices, seq_lens_pre_verify
+    )
+    if batch is None:
+        reset_c128_verify_kv_cache(attn_backend)
+        return
+    flat_indices, req_pool_gathered, seq_lens = batch
+
     token_to_kv_pool = attn_backend.token_to_kv_pool
     assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
     head_dim = model.model.config.head_dim
-    bs = len(accepted_kv_score_indices_per_req_cpu)
 
     for layer in model.model.layers:
         mqa = layer.self_attn
@@ -111,53 +215,19 @@ def update_c128_online_state_after_mtp_verify(
             layer_id
         ).kv_score_buffer.kv_score
         ape = compressor.ape.view(-1, head_dim)
-        out_buf = kv_scores.new_empty(1, head_dim)
 
-        for req_idx in range(bs):
-            accepted_flat = accepted_kv_score_indices_per_req_cpu[req_idx]
-            if not accepted_flat:
-                continue
-            req_pool_index = int(req_pool_indices[req_idx].item())
-            base_seq = int(seq_lens_pre_verify[req_idx].item())
-
-            for step, flat_idx in enumerate(accepted_flat):
-                seq_len = base_seq + step + 1
-                state_index = _online_state_index(
-                    token_to_kv_pool, req_to_token, req_pool_index, seq_len
-                )
-                c128_online_decode_triton(
-                    state_buffer,
-                    kv_scores[flat_idx : flat_idx + 1],
-                    out_buf,
-                    ape,
-                    torch.tensor(
-                        [state_index], device=kv_scores.device, dtype=torch.int32
-                    ),
-                    torch.tensor([seq_len], device=kv_scores.device, dtype=torch.int32),
-                    head_dim,
-                    disable_state_update=False,
-                )
-                if seq_len % 128 == 0:
-                    kv_out = out_buf[0:1].clone()
-                    rope_plan = CompressorDecodePlan(
-                        128,
-                        torch.tensor([seq_len], device=kv_scores.device, dtype=torch.int32),
-                    )
-                    compress_fused_norm_rope_inplace(
-                        kv_out,
-                        compressor.norm.weight,
-                        compressor.norm.variance_epsilon,
-                        compressor.freqs_cis,
-                        rope_plan,
-                    )
-                    kv_out = rotate_activation(kv_out) if compressor.rotate else kv_out
-                    _store_c128_compressed_kv(
-                        token_to_kv_pool=token_to_kv_pool,
-                        req_to_token=req_to_token,
-                        layer_id=layer_id,
-                        req_pool_index=req_pool_index,
-                        seq_len=seq_len,
-                        compressed_kv=kv_out,
-                    )
+        _replay_c128_online_decode_batch_for_layer(
+            token_to_kv_pool=token_to_kv_pool,
+            req_to_token=req_to_token,
+            layer_id=layer_id,
+            kv_scores=kv_scores,
+            state_buffer=state_buffer,
+            ape=ape,
+            head_dim=head_dim,
+            flat_indices=flat_indices,
+            req_pool_gathered=req_pool_gathered,
+            seq_lens=seq_lens,
+            compressor=compressor,
+        )
 
     reset_c128_verify_kv_cache(attn_backend)

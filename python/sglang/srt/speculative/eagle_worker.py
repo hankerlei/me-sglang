@@ -992,7 +992,7 @@ class EAGLEWorker(TpModelWorker):
                 model=self.target_worker.model_runner.model,
                 req_pool_indices=batch.req_pool_indices,
                 seq_lens_pre_verify=seq_lens_pre_verify,
-                accepted_kv_score_indices_per_req_cpu=res.accepted_kv_score_indices_per_req_cpu,
+                accept_index=res.accepted_indices,
             )
 
         if batch.return_logprob:

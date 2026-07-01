@@ -1793,7 +1793,7 @@ class DeepseekV4AttnBackend(
         model,
         req_pool_indices: torch.Tensor,
         seq_lens_pre_verify: torch.Tensor,
-        accepted_kv_score_indices_per_req_cpu: List[List[int]],
+        accept_index: torch.Tensor,
     ) -> None:
         from sglang.srt.layers.attention.dsv4.c128_online_eagle import (
             update_c128_online_state_after_mtp_verify,
@@ -1805,7 +1805,7 @@ class DeepseekV4AttnBackend(
             req_pool_indices=req_pool_indices,
             req_to_token=self.req_to_token,
             seq_lens_pre_verify=seq_lens_pre_verify,
-            accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
+            accept_index=accept_index,
         )
 
 

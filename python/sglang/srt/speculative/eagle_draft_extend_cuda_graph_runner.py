@@ -23,6 +23,7 @@ from sglang.srt.model_executor.cuda_graph_runner import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
+    DraftExtendCudaGraphExtendBufs,
     ForwardBatch,
     ForwardMode,
 )
@@ -55,6 +56,7 @@ class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     seq_lens: torch.Tensor
     seq_lens_cpu: torch.Tensor
     extend_seq_lens: torch.Tensor
+    extend_prefix_lens: torch.Tensor
     num_correct_drafts: torch.Tensor
     num_accept_tokens: torch.Tensor
     next_token_logits_buffer: torch.Tensor
@@ -157,6 +159,9 @@ class EAGLEDraftExtendCudaGraphRunner:
             extend_seq_lens = torch.full(
                 (self.max_bs,), self.num_tokens_per_bs, dtype=torch.int32
             )
+            extend_prefix_lens = torch.zeros(
+                (self.max_bs,), dtype=torch.int32, device=model_runner.device
+            )
             num_correct_drafts = torch.full(
                 (self.max_bs,), self.num_tokens_per_bs, dtype=torch.int32
             )
@@ -215,6 +220,7 @@ class EAGLEDraftExtendCudaGraphRunner:
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             extend_seq_lens=extend_seq_lens,
+            extend_prefix_lens=extend_prefix_lens,
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=num_accept_tokens,
             next_token_logits_buffer=next_token_logits_buffer,
@@ -231,6 +237,23 @@ class EAGLEDraftExtendCudaGraphRunner:
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+
+    def can_run_bs(self, bs: int, can_run_dp_cuda_graph: bool = True) -> bool:
+        """Lightweight cuda-graph eligibility check without building a ForwardBatch."""
+        if self.require_mlp_tp_gather:
+            return False
+        is_bs_supported = (
+            bs in self.graphs if self.disable_padding else bs <= self.max_bs
+        )
+        if self.require_mlp_sync:
+            is_bs_supported = is_bs_supported and can_run_dp_cuda_graph
+        return is_bs_supported
+
+    def get_extend_metadata_bufs(self, bs: int) -> DraftExtendCudaGraphExtendBufs:
+        return DraftExtendCudaGraphExtendBufs(
+            extend_seq_lens=self.buffers.extend_seq_lens[:bs],
+            extend_prefix_lens=self.buffers.extend_prefix_lens[:bs],
+        )
 
     def can_run(self, forward_batch: ForwardBatch):
         if self.require_mlp_tp_gather:
@@ -480,6 +503,8 @@ class EAGLEDraftExtendCudaGraphRunner:
             buffers.extend_seq_lens[:raw_bs].copy_(forward_batch.extend_seq_lens)
         else:
             buffers.extend_seq_lens[:raw_bs].fill_(self.num_tokens_per_bs)
+        if forward_batch.extend_prefix_lens is not None:
+            buffers.extend_prefix_lens[:raw_bs].copy_(forward_batch.extend_prefix_lens)
         buffers.out_cache_loc[:num_tokens].copy_(forward_batch.out_cache_loc)
         buffers.positions[:num_tokens].copy_(forward_batch.positions)
         if (

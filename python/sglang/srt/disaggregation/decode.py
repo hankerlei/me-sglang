@@ -1442,6 +1442,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         req.set_extend_input_len(req.fill_len - total_prefix_len)
 
+        if isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
+            if prefix_len > 0:
+                prefix_on_device = prefix_indices.to(
+                    device=kv_loc.device, dtype=kv_loc.dtype
+                )
+                all_kv = torch.cat([prefix_on_device, kv_loc])
+            else:
+                all_kv = kv_loc
+            self.token_to_kv_pool.clear_online_c128_for_full_kv_locs(all_kv)
+
         # Return the transfer destination indices:
         if self.scheduler.enable_hisparse:
             return host_indices

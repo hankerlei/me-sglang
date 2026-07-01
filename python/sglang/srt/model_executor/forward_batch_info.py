@@ -80,6 +80,14 @@ _skip_attn_backend_init_warned = False
 _is_npu = is_npu()
 
 
+@dataclass(frozen=True)
+class DraftExtendCudaGraphExtendBufs:
+    """Pre-allocated GPU slices for draft-extend metadata (avoids per-step H2D)."""
+
+    extend_seq_lens: torch.Tensor
+    extend_prefix_lens: torch.Tensor
+
+
 class ForwardMode(IntEnum):
     # Extend a sequence. The KV cache of the beginning part of the sequence is already computed (e.g., system prompt).
     # It is also called "prefill" in common terminology.
@@ -565,6 +573,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         cls,
         batch: ScheduleBatch,
         model_runner: ModelRunner,
+        draft_extend_cuda_graph_bufs: Optional[DraftExtendCudaGraphExtendBufs] = None,
     ):
         # Consume one-shot per-forward overrides from SB; reset to defaults so
         # the next forward on the same SB starts clean. See SB field comment
@@ -762,12 +771,26 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if isinstance(extend_seq_lens, list):
                 # Main path: H2D from host lists; populate *_cpu mirrors.
                 assert isinstance(extend_prefix_lens, list)
-                ret.extend_seq_lens = torch.tensor(
-                    extend_seq_lens, dtype=torch.int32
-                ).to(device, non_blocking=True)
-                ret.extend_prefix_lens = torch.tensor(
-                    extend_prefix_lens, dtype=torch.int32
-                ).to(device, non_blocking=True)
+                if draft_extend_cuda_graph_bufs is not None:
+                    num_draft_tokens = extend_seq_lens[0]
+                    extend_seq_lens_buf = draft_extend_cuda_graph_bufs.extend_seq_lens
+                    extend_prefix_lens_buf = (
+                        draft_extend_cuda_graph_bufs.extend_prefix_lens
+                    )
+                    extend_seq_lens_buf.fill_(num_draft_tokens)
+                    extend_prefix_lens_buf.copy_(
+                        batch.seq_lens[: extend_seq_lens_buf.shape[0]]
+                    )
+                    extend_prefix_lens_buf.sub_(num_draft_tokens)
+                    ret.extend_seq_lens = extend_seq_lens_buf
+                    ret.extend_prefix_lens = extend_prefix_lens_buf
+                else:
+                    ret.extend_seq_lens = torch.tensor(
+                        extend_seq_lens, dtype=torch.int32
+                    ).to(device, non_blocking=True)
+                    ret.extend_prefix_lens = torch.tensor(
+                        extend_prefix_lens, dtype=torch.int32
+                    ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = extend_prefix_lens
                 ret.extend_seq_lens_cpu = extend_seq_lens
             else:

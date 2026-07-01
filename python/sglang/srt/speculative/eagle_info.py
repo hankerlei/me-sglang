@@ -499,10 +499,6 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
         if has_finished:
             num_correct_drafts = (accept_index != -1).sum(dim=1) - 1
 
-        accepted_kv_score_indices_per_req_cpu = [
-            [int(idx) for idx in row if idx != -1] for row in accept_index.tolist()
-        ]
-
         # Free the KV cache for unaccepted tokens
         # TODO: fuse them
         accept_index = accept_index[accept_index != -1]
@@ -619,7 +615,6 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
                 accept_tokens=accept_tokens,
                 num_correct_drafts_per_req_cpu=num_correct_drafts_list,
                 accept_indices=accept_index,
-                accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
             )
         else:
             if page_size == 1 or self.topk == 1:
@@ -701,7 +696,6 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
                 accept_tokens=accept_tokens,
                 num_correct_drafts_per_req_cpu=num_correct_drafts_list,
                 accept_indices=accept_index,
-                accepted_kv_score_indices_per_req_cpu=accepted_kv_score_indices_per_req_cpu,
             )
 
 
@@ -1039,8 +1033,6 @@ class EagleVerifyOutput:
     num_correct_drafts_per_req_cpu: List[int]
     # Accepted indices from logits_output.next_token_logits
     accept_indices: torch.Tensor
-    # Per-req global flat rows into verify kv_score / accept_index (pre-flatten).
-    accepted_kv_score_indices_per_req_cpu: List[List[int]]
     # Whether the target verify forward ran a captured cuda graph. Set by
     # the worker after `EagleVerifyInput.sample` returns; default kept so
     # idle / direct constructions don't have to pass it.
@@ -1071,5 +1063,4 @@ class EagleVerifyOutput:
             accept_indices=torch.full(
                 (0, spec_steps + 1), -1, dtype=torch.int32, device=device
             ),
-            accepted_kv_score_indices_per_req_cpu=[],
         )

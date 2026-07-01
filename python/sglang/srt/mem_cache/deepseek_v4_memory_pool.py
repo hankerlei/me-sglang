@@ -662,6 +662,37 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ), "Only c4 layers have indexer states."
         return indexer_compress_state_pool
 
+    def clear_online_c128_for_full_kv_locs(self, full_locs: torch.Tensor) -> None:
+        """Zero online c128 compress state + compressed KV when full slots are reused."""
+        if not ONLINE_C128 or full_locs.numel() == 0:
+            return
+        full_locs = full_locs[full_locs > 0]
+        if full_locs.numel() == 0:
+            return
+
+        swa_locs = self.translate_loc_from_full_to_swa(full_locs)
+        swa_pages = torch.unique(swa_locs // self.swa_page_size)
+        for pool in self.compress_state_pools:
+            if pool is None or pool.ring_size != 1:
+                continue
+            buf = pool.kv_score_buffer.kv_score
+            valid = swa_pages[(swa_pages >= 0) & (swa_pages < buf.shape[0])]
+            if valid.numel() == 0:
+                continue
+            idx = valid.to(device=buf.device, dtype=torch.long)
+            buf[idx] = 0
+
+        c128_locs = torch.unique(full_locs // 128)
+        for item in self.layer_mapping:
+            if item is None or item.compress_ratio != 128:
+                continue
+            buf = item.compress_kv_pool.get_key_buffer(item.compress_layer_id)
+            valid = c128_locs[(c128_locs >= 0) & (c128_locs < buf.shape[0])]
+            if valid.numel() == 0:
+                continue
+            idx = valid.to(device=buf.device, dtype=torch.long)
+            buf[idx] = 0
+
     def _swa_local_layer_id(self, layer_id: int) -> int:
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""
         return layer_id - self._stage_start
