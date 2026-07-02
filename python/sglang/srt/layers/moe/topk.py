@@ -1199,6 +1199,25 @@ def kimi_k2_biased_topk_impl(
     return topk_weights, topk_ids
 
 
+def _restore_legacy_musa_eplb_topk_postprocess(
+    topk_ids: torch.Tensor,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
+    num_token_non_padded: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Keep MUSA EPLB remap semantics from the pre-v0.5.13 merge.
+
+    Upstream moved logical-to-physical remapping into _post_process_topk_ids(),
+    but that shared postprocess currently applies the remap only on CUDA. The
+    MUSA biased-topk fallback/JIT paths used to remap locally, so keep doing it
+    here without touching paths that already remap, such as TileLang MUSA.
+    """
+    if not _is_musa:
+        return topk_ids
+    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+    return topk_ids
+
+
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=(_is_npu or _is_musa))
 def biased_topk_impl(
     hidden_states: torch.Tensor,
@@ -1256,6 +1275,9 @@ def biased_topk_impl(
             topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    topk_ids = _restore_legacy_musa_eplb_topk_postprocess(
+        topk_ids, expert_location_dispatch_info, num_token_non_padded
+    )
     return topk_weights, topk_ids
 
 
@@ -1295,6 +1317,9 @@ def biased_topk_jit_kernel_impl(
             score_func="sqrtsoftplus",
         )
 
+        topk_ids = _restore_legacy_musa_eplb_topk_postprocess(
+            topk_ids, expert_location_dispatch_info, num_token_non_padded
+        )
         return topk_weights, topk_ids
 
     else:
@@ -1312,6 +1337,9 @@ def biased_topk_jit_kernel_impl(
         )
         topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(
             torch.int32
+        )
+        topk_ids = _restore_legacy_musa_eplb_topk_postprocess(
+            topk_ids, expert_location_dispatch_info, num_token_non_padded
         )
         return topk_weights, topk_ids
 

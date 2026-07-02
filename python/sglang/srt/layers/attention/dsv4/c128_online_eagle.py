@@ -35,6 +35,11 @@ def _flatten_accept_index_for_replay(
     seq_lens_pre_verify: torch.Tensor,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Flatten EAGLE ``accept_index`` into GPU replay rows without D2H."""
+    if accept_index.dim() != 2:
+        raise RuntimeError(
+            "online c128 EAGLE replay requires 2D accept_index from EAGLE V2; "
+            f"got shape={tuple(accept_index.shape)}"
+        )
     bs, ncols = accept_index.shape
     device = accept_index.device
     flat = accept_index.reshape(-1)
@@ -118,7 +123,8 @@ def _replay_c128_online_decode_batch_for_layer(
     # Online c128 state for a SWA page must be updated in token order. The batched
     # triton launch runs one program per token in parallel, so concurrent accepts
     # within the same 128-chunk race on the same state slot.
-    order = torch.lexsort((seq_lens, req_pool_gathered))
+    sort_stride = seq_lens.max() + 1
+    order = torch.argsort(req_pool_gathered.to(torch.int64) * sort_stride + seq_lens)
     flat_indices = flat_indices[order]
     req_pool_gathered = req_pool_gathered[order]
     seq_lens = seq_lens[order]

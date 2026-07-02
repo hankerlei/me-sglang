@@ -894,10 +894,8 @@ class CommonKVSender(BaseKVSender):
         is_last_chunk = self.curr_idx == self.num_kv_indices
 
         if self.kv_mgr.enable_all_cp_ranks_for_transfer:
-            kv_indices, index_slice = filter_kv_indices_for_cp_rank(
-                self.kv_mgr,
-                kv_indices,
-                index_slice,
+            kv_indices, index_slice = self._filter_kv_indices_for_cp_rank(
+                kv_indices, index_slice
             )
         elif self.kv_mgr.is_dummy_cp_rank:
             if not is_last_chunk:

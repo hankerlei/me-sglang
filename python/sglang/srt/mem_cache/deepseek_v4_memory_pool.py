@@ -27,6 +27,26 @@ _is_musa = is_musa()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
+_FP8_DTYPES = tuple(
+    dtype
+    for dtype in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e4m3fnuz", None),
+        getattr(torch, "float8_e5m2", None),
+        getattr(torch, "float8_e5m2fnuz", None),
+    )
+    if dtype is not None
+)
+
+
+def _zero_rows_by_index(buf: torch.Tensor, idx: torch.Tensor) -> None:
+    if _is_musa and buf.dtype in _FP8_DTYPES:
+        # MUSA does not implement IndexPut for float8 tensors.  The online C128
+        # cache is byte-addressable, so clear the same storage through uint8.
+        buf.view(torch.uint8).reshape(buf.shape[0], -1).index_fill_(0, idx, 0)
+    else:
+        buf[idx] = 0
+
 
 def get_compress_state_ring_size(
     compress_ratio: int, is_speculative: bool = False
@@ -671,6 +691,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             return
 
         swa_locs = self.translate_loc_from_full_to_swa(full_locs)
+        swa_locs = swa_locs[swa_locs > 0]
         swa_pages = torch.unique(swa_locs // self.swa_page_size)
         for pool in self.compress_state_pools:
             if pool is None or pool.ring_size != 1:
@@ -680,18 +701,20 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             if valid.numel() == 0:
                 continue
             idx = valid.to(device=buf.device, dtype=torch.long)
-            buf[idx] = 0
+            _zero_rows_by_index(buf, idx)
 
-        c128_locs = torch.unique(full_locs // 128)
+        c128_pool_page_size = self.c128_kv_pool.page_size
+        c128_locs = full_locs // 128
+        c128_pages = torch.unique(c128_locs // c128_pool_page_size)
         for item in self.layer_mapping:
             if item is None or item.compress_ratio != 128:
                 continue
             buf = item.compress_kv_pool.get_key_buffer(item.compress_layer_id)
-            valid = c128_locs[(c128_locs >= 0) & (c128_locs < buf.shape[0])]
+            valid = c128_pages[(c128_pages >= 0) & (c128_pages < buf.shape[0])]
             if valid.numel() == 0:
                 continue
             idx = valid.to(device=buf.device, dtype=torch.long)
-            buf[idx] = 0
+            _zero_rows_by_index(buf, idx)
 
     def _swa_local_layer_id(self, layer_id: int) -> int:
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""

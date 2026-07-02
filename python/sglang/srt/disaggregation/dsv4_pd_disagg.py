@@ -116,6 +116,7 @@ def prepare_prefill_swa_state_indices(
     swa_page_size: int,
     total_pages: int,
     first_page: int,
+    transfer_first_page: Optional[int] = None,
 ) -> Tuple[Optional[List[int]], Optional[List[int]]]:
     """Returns (swa_state_indices, relative_global_pages for decode-TP align)."""
     swa_pages = unique_swa_page_indices(window_swa_locs, swa_page_size)
@@ -138,7 +139,7 @@ def prepare_prefill_swa_state_indices(
         total_pages=total_pages,
         cp_rank=kv_mgr.attn_cp_rank,
         cp_size=kv_mgr.attn_cp_size,
-        first_page=first_page,
+        first_page=transfer_first_page if transfer_first_page is not None else first_page,
     )
     if rank_global.size == 0:
         return None, None
@@ -152,7 +153,7 @@ def prepare_prefill_swa_state_indices(
         g_i, s_i = int(g), int(s)
         rel = g_i - int(first_page)
         prev = swa_to_rel.get(s_i)
-        if prev is None or rel < prev:
+        if prev is None or rel > prev:
             swa_to_rel[s_i] = rel
     ordered = sorted(swa_to_rel.items(), key=lambda item: item[1])
     swa_list = [s for s, _ in ordered]

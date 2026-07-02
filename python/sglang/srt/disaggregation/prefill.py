@@ -992,6 +992,11 @@ class SchedulerDisaggregationPrefillMixin:
                         self.req_to_token_pool.req_to_token[req.req_pool_idx, 0].item()
                         // page_size
                     )
+                    transfer_first_page = getattr(
+                        req.disagg_kv_sender, "_transfer_first_page", None
+                    )
+                    if transfer_first_page is None and kv_indices.size > 0:
+                        transfer_first_page = int(kv_indices.min() // page_size)
                     state_indices, state_global_pages = prepare_prefill_swa_state_indices(
                         kv_mgr,
                         window_kv_indices_full.cpu().numpy(),
@@ -1000,6 +1005,7 @@ class SchedulerDisaggregationPrefillMixin:
                         swa_page_size,
                         req.disagg_kv_sender.num_kv_indices,
                         first_page,
+                        transfer_first_page=transfer_first_page,
                     )
                     return state_indices
                 else:
