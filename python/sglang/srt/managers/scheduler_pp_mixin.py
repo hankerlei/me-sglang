@@ -479,9 +479,8 @@ class SchedulerPPMixin:
 
                 if tmbs[next_mb_id] is not None:
                     next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                    next_release_rids = self.process_decode_transfer_queue(
-                        next_release_rids
-                    )
+                    self.process_decode_transfer_queue(next_release_rids)
+                    release_rids = next_release_rids
                 self._pp_commit_comm_work(send_release_work)
 
                 # post-process the coming microbatch
@@ -518,7 +517,6 @@ class SchedulerPPMixin:
                         )
 
                 self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
 
@@ -867,13 +865,36 @@ class SchedulerPPMixin:
         self: Scheduler,
         tmbs: List[List[str]],
         next_first_rank_mb_id: int,
-        release_rids: List[str],
+        release_rids,
         transferred_rids: List[str],
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
             if tmbs[next_first_rank_mb_id] is not None:
                 release_rids = transferred_rids
+                if self.server_args.disaggregation_mode == "decode":
+                    from sglang.srt.disaggregation.decode import (
+                        prefill_aux_snapshot_from_metadata_buffers,
+                    )
+
+                    prefill_aux = {}
+                    transfer_queue = self.disagg_decode_transfer_queue
+                    if transferred_rids and transfer_queue is not None:
+                        transfer_rid_set = set(transferred_rids)
+                        for decode_req in transfer_queue.queue:
+                            rid = decode_req.req.rid
+                            if rid in transfer_rid_set:
+                                prefill_aux[rid] = (
+                                    prefill_aux_snapshot_from_metadata_buffers(
+                                        decode_req,
+                                        transfer_queue.metadata_buffers,
+                                        transfer_queue.spec_algorithm,
+                                    )
+                                )
+                    release_rids = {
+                        "rids": release_rids,
+                        "prefill_aux": prefill_aux,
+                    }
                 send_release_work = self._pp_send_pyobj_to_next_stage(
                     release_rids, async_send=True
                 )
@@ -1387,17 +1408,51 @@ class SchedulerPPMixin:
         return None
 
     def process_decode_transfer_queue(
-        self: Scheduler, release_rids: Optional[List[str]]
+        self: Scheduler, release_info
     ):
-        if release_rids is not None:
+        from sglang.srt.disaggregation.decode import (
+            apply_prefill_aux_snapshot,
+            parse_pp_decode_release_info,
+        )
+
+        rids, prefill_aux = parse_pp_decode_release_info(release_info)
+        if rids is not None:
             released_reqs = self.disagg_decode_transfer_queue.pop_transferred(
-                release_rids
+                rids
             )
+            good_reqs = []
+            for req in released_reqs:
+                snapshot = prefill_aux.get(req.rid)
+                if snapshot is not None and len(req.output_ids) == 0:
+                    apply_prefill_aux_snapshot(
+                        req, snapshot, self.spec_algorithm
+                    )
+                if len(req.output_ids) == 0:
+                    from http import HTTPStatus
+
+                    from sglang.srt.disaggregation.utils import prepare_abort
+                    from sglang.srt.mem_cache.common import release_kv_cache
+
+                    logger.error(
+                        "Prefill aux metadata missing after PP release for "
+                        f"request {req.rid} on PP rank {self.pp_group.rank}"
+                    )
+                    prepare_abort(
+                        req,
+                        "Prefill aux metadata missing after PP release",
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    self.output_streamer.stream_output(
+                        [req], req.return_logprob
+                    )
+                    release_kv_cache(req, self.tree_cache, is_insert=False)
+                    continue
+                good_reqs.append(req)
             if self.enable_hisparse:
-                for req in released_reqs:
+                for req in good_reqs:
                     self.hisparse_coordinator.admit_request_direct(req)
-            self.waiting_queue.extend(released_reqs)
-            return [req.rid for req in released_reqs]
+            self.waiting_queue.extend(good_reqs)
+            return rids
         return None
 
 

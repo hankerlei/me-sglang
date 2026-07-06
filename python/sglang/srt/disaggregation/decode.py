@@ -94,6 +94,98 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+
+def prefill_aux_snapshot_from_metadata_buffers(
+    decode_req,
+    metadata_buffers,
+    spec_algorithm: "SpeculativeAlgorithm",
+) -> Dict[str, Any]:
+    """Read prefill aux fields from metadata buffers on the last PP decode rank."""
+    idx = decode_req.metadata_buffer_index
+    (
+        output_id,
+        cached_tokens,
+        output_token_logprobs_val,
+        output_token_logprobs_idx,
+        output_top_logprobs_val,
+        output_top_logprobs_idx,
+        output_topk_p,
+        output_topk_index,
+        output_hidden_states,
+        _output_bootstrap_room,
+    ) = metadata_buffers.get_buf(idx)
+    req = decode_req.req
+    snapshot: Dict[str, Any] = {
+        "output_id": int(output_id[0].item()),
+        "cached_tokens": int(cached_tokens[0].item()),
+        "cached_tokens_device": int(cached_tokens[1].item()),
+        "cached_tokens_host": int(cached_tokens[2].item()),
+        "cached_tokens_storage": int(cached_tokens[3].item()),
+    }
+    if req.return_logprob:
+        snapshot["logprob"] = {
+            "output_token_logprobs_val": output_token_logprobs_val[0].item(),
+            "output_token_logprobs_idx": output_token_logprobs_idx[0].item(),
+            "output_top_logprobs_val": output_top_logprobs_val[
+                : req.logprob.top_logprobs_num
+            ].tolist(),
+            "output_top_logprobs_idx": output_top_logprobs_idx[
+                : req.logprob.top_logprobs_num
+            ].tolist(),
+        }
+    if not spec_algorithm.is_none():
+        snapshot["output_topk_p"] = output_topk_p
+        snapshot["output_topk_index"] = output_topk_index
+        snapshot["hidden_states_tensor"] = output_hidden_states
+    return snapshot
+
+
+def apply_prefill_aux_snapshot(
+    req: "Req",
+    snapshot: Dict[str, Any],
+    spec_algorithm: "SpeculativeAlgorithm",
+) -> None:
+    """Apply prefill aux fields broadcast from the last PP decode rank."""
+    if len(req.output_ids) == 0:
+        req.output_ids.append(snapshot["output_id"])
+    req.cached_tokens = snapshot["cached_tokens"]
+    req.already_computed = req.cached_tokens
+    req.cached_tokens_device = snapshot["cached_tokens_device"]
+    req.cached_tokens_host = snapshot["cached_tokens_host"]
+    req.cached_tokens_storage = snapshot["cached_tokens_storage"]
+    if not spec_algorithm.is_none():
+        if "output_topk_p" in snapshot:
+            req.output_topk_p = snapshot["output_topk_p"]
+            req.output_topk_index = snapshot["output_topk_index"]
+        if "hidden_states_tensor" in snapshot:
+            req.hidden_states_tensor = snapshot["hidden_states_tensor"]
+    if req.return_logprob and "logprob" in snapshot:
+        logprob_snap = snapshot["logprob"]
+        req.logprob.output_token_logprobs_val.append(
+            logprob_snap["output_token_logprobs_val"]
+        )
+        req.logprob.output_token_logprobs_idx.append(
+            logprob_snap["output_token_logprobs_idx"]
+        )
+        req.logprob.output_top_logprobs_val.append(
+            logprob_snap["output_top_logprobs_val"]
+        )
+        req.logprob.output_top_logprobs_idx.append(
+            logprob_snap["output_top_logprobs_idx"]
+        )
+
+
+def parse_pp_decode_release_info(
+    release_info,
+) -> Tuple[Optional[List[str]], Dict[str, Dict[str, Any]]]:
+    if release_info is None:
+        return None, {}
+    if isinstance(release_info, dict):
+        return release_info.get("rids"), release_info.get("prefill_aux", {})
+    return release_info, {}
+
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
@@ -1497,6 +1589,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self.staging_handler.register_decode_req(dr.req.bootstrap_room, dr)
 
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
+        server_args = self.scheduler.server_args
+        skip_aux_metadata = False
+        if server_args.pp_size > 1:
+            from sglang.srt.distributed import get_pp_group
+
+            skip_aux_metadata = not get_pp_group().is_last_rank
+
+        if skip_aux_metadata:
+            self._commit_hicache_local_restore_to_req(decode_req)
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            decode_req.req.time_stats.set_wait_queue_entry_time()
+            return
+
         idx = decode_req.metadata_buffer_index
         (
             output_id,

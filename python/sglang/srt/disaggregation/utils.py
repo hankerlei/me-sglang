@@ -81,10 +81,18 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers, server_args) -> N
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
     """
+    skip_gate = False
+    if server_args is not None and server_args.pp_size > 1:
+        from sglang.srt.distributed import get_pp_group
+
+        skip_gate = not get_pp_group().is_last_rank
+
     for i, poll_val in enumerate(polls):
         if poll_val == int(KVPoll.Success):
             decode_req = decode_reqs[i]
             if _is_fake_transfer(decode_req.req, server_args):
+                continue
+            if skip_gate:
                 continue
             actual_room = metadata_buffers.bootstrap_room[
                 decode_req.metadata_buffer_index, 0
