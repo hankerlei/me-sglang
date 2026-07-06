@@ -874,19 +874,20 @@ class SchedulerDisaggregationPrefillMixin:
     def process_prefill_chunk(self: Scheduler) -> None:
         chunked_req_to_exclude = set()
         if self.chunked_req:
-            chunked_req_to_exclude.add(self.chunked_req)
-            maybe_cache_unfinished_req(self.chunked_req, self.tree_cache, chunked=True)
+            req = self.chunked_req
+            chunked_req_to_exclude.add(req)
+            maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
 
-            if not self.check_bootstrap(self.chunked_req):
+            if not self.check_bootstrap(req):
                 self.chunked_req = None  # stop the current chunked prefill
             elif self.enable_overlap:
                 # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
-                self.chunked_req.tmp_end_idx = min(
-                    self.chunked_req.fill_len,
-                    len(self.chunked_req.origin_input_ids),
+                req.tmp_end_idx = min(
+                    req.fill_len,
+                    len(req.origin_input_ids),
                 )
             else:
-                self.send_kv_chunk(self.chunked_req)
+                self.send_kv_chunk(req)
 
             if self.chunked_req is not None:
                 self.running_batch.batch_is_full = False
@@ -939,10 +940,11 @@ class SchedulerDisaggregationPrefillMixin:
             .cpu()
             .numpy()
         )
-        state_indices = None
+        state_indices: Optional[List] = None
         state_global_pages = None
-        if last_chunk and self.pp_group.is_last_rank:
-            self.disagg_metadata_buffers.set_buf(req)
+        if last_chunk:
+            if self.pp_group.is_last_rank:
+                self.disagg_metadata_buffers.set_buf(req)
 
             # fill_ids includes the token sampled during prefill, but decode
             # registers state pages over origin_input_ids (DecodePreallocQueue)
