@@ -602,10 +602,23 @@ class CommonKVManager(BaseKVManager):
 
         # Decode-only EAGLE: draft compress KV is appended after target compress KV
         # in dst registration while prefill sends target buffers only.
+        #
+        # Guard: `len(src) <= kv_layout_len` is true for both kv_data and
+        # state_data layouts under PP. Only recurse when src length precisely
+        # matches the kv_data count for this PP stage (2*c4_stage + c128_stage);
+        # otherwise src is state_data with an extra SWA prefix, and we must
+        # fall through to the state_data slicing branch below.
+        # Example:
+        # EAGLE: src_kv_ptrs = kv_data_stage_len
+        # NOT EAGLE: src_kv_ptrs = swa_L + kv_data_stage_len
         if len(dst_kv_ptrs) > kv_layout_len and len(src_kv_ptrs) <= kv_layout_len:
-            return self._mla_slice_ptrs_for_pp(
-                src_kv_ptrs, dst_kv_ptrs[:kv_layout_len], mla_ratios
+            kv_data_stage_len = (
+                2 * (c4_off_e - c4_off_s) + (c128_off_e - c128_off_s)
             )
+            if len(src_kv_ptrs) == kv_data_stage_len:
+                return self._mla_slice_ptrs_for_pp(
+                    src_kv_ptrs, dst_kv_ptrs[:kv_layout_len], mla_ratios
+                )
 
         if len(dst_kv_ptrs) == kv_layout_len:
             sliced_dst = (
