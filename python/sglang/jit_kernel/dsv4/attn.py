@@ -134,7 +134,12 @@ def create_paged_compress_data_kernel(
         )
         swa_page = swa_loc // swa_page_size
         state_loc = swa_page * ring_size + (swa_loc % ring_size)
-        state_loc = state_loc // cr
+        # Online c128 (ring_size=1): one slot per SWA page; offline uses // cr.
+        if ring_size == 1:
+            state_index = state_loc
+        else:
+            state_index = state_loc // cr
+        state_loc = state_index
         if i == 0:
             v0 = state_loc
         elif i == 1:
