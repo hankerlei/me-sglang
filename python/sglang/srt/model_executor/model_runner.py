@@ -1174,6 +1174,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 moe_data_model_parallel_size=self.moe_dp_size,
                 duplicate_tp_group=self.server_args.enable_pdmux,
                 enable_symm_mem=self.server_args.enable_symm_mem,
+                enable_cuda_graph=self._will_capture_device_graph(),
                 recovered_rank=self.server_args.elastic_ep_rejoin,
             )
             initialize_dp_attention(
@@ -2867,22 +2868,24 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             column_starts=ngram_embedding_info.out_column_starts,
         )
 
+    def _will_capture_device_graph(self) -> bool:
+        """Return True when init_device_graphs would capture a device graph."""
+        if not self.is_generation:
+            return False
+        if self.server_args.model_impl.lower() == ModelImpl.MINDSPORE:
+            return False
+        if self.device != "cpu" and self.server_args.disable_cuda_graph:
+            return False
+        if self.device == "cpu" and not self.server_args.enable_torch_compile:
+            return False
+        return True
+
     def init_device_graphs(self):
         """Capture device graphs."""
         self.graph_runner = None
         self.graph_mem_usage = 0
 
-        if not self.is_generation:
-            # TODO: Currently, cuda graph only captures decode steps, which only exists for generation models
-            return
-
-        if self.server_args.model_impl.lower() == ModelImpl.MINDSPORE:
-            return
-
-        if self.device != "cpu" and self.server_args.disable_cuda_graph:
-            return
-
-        if self.device == "cpu" and not self.server_args.enable_torch_compile:
+        if not self._will_capture_device_graph():
             return
 
         tic = time.perf_counter()
