@@ -229,6 +229,45 @@ class PyNcclCommunicator:
                 ),
             )
 
+    def all_gather_into_list(
+        self,
+        output_tensor_list: list,
+        input_tensor: torch.Tensor,
+        sizes: Optional[list[int]] = None,
+    ):
+        """All-gather directly into pre-allocated list slots (no staging buffer)."""
+        if self.disabled:
+            return
+        assert input_tensor.device == self.device, (
+            f"this nccl communicator is created to work on {self.device}, "
+            f"but the input tensor is on {input_tensor.device}"
+        )
+        if sizes is None:
+            sizes = [t.shape[0] for t in output_tensor_list]
+
+        stream = self._resolve_stream()
+        cuda_stream = cudaStream_t(
+            stream.cuda_stream if not _is_musa else stream.musa_stream
+        )
+
+        self.nccl.ncclGroupStart()
+        for root, split_size in enumerate(sizes):
+            dst = output_tensor_list[root]
+            assert dst.shape[0] == split_size, (
+                f"all_gather_into_list size mismatch at root {root}: "
+                f"dst dim0={dst.shape[0]}, expected {split_size}"
+            )
+            self.nccl.ncclBroadcast(
+                buffer_type(input_tensor.data_ptr()),
+                buffer_type(dst.data_ptr()),
+                dst.numel(),
+                ncclDataTypeEnum.from_torch(input_tensor.dtype),
+                root,
+                self.comm,
+                cuda_stream,
+            )
+        self.nccl.ncclGroupEnd()
+
     def cp_all_gather_into_tensor(
         self,
         output_tensor: torch.Tensor,

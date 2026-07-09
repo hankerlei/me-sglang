@@ -197,6 +197,50 @@ def reg_reduce_scatter_tensor(
     group._reduce_scatter_tensor(output, input)
 
 
+def _try_contiguous_gather_buffer(
+    output_tensor_list: List[torch.Tensor],
+    sizes: List[int],
+) -> Optional[torch.Tensor]:
+    """Return a single contiguous view when list slots share one storage slab."""
+    if not output_tensor_list:
+        return None
+
+    first = output_tensor_list[0]
+    if not first.is_contiguous():
+        return None
+
+    storage = first.untyped_storage()
+    row_numel = first[0].numel() if first.shape[0] > 0 else 1
+    for dim in first.shape[1:]:
+        row_numel *= dim
+
+    byte_offset = 0
+    for t, size in zip(output_tensor_list, sizes):
+        if (
+            t.untyped_storage() is not storage
+            or t.dtype != first.dtype
+            or t.device != first.device
+            or not t.is_contiguous()
+            or t.shape[0] != size
+            or t.shape[1:] != first.shape[1:]
+        ):
+            return None
+        if t.data_ptr() != first.data_ptr() + byte_offset:
+            return None
+        byte_offset += size * row_numel * first.element_size()
+
+    total = sum(sizes)
+    if total == first.shape[0]:
+        return first
+
+    stride = first.stride()
+    return first.as_strided(
+        (total,) + first.shape[1:],
+        stride,
+        storage_offset=first.storage_offset(),
+    )
+
+
 @register_custom_op(mutates_args=["output"])
 def reg_all_to_all_single(
     output: torch.Tensor, input: torch.Tensor, group_name: str
@@ -840,6 +884,16 @@ class GroupCoordinator:
             pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
             return output
 
+    def _assert_pynccl_for_graph_capture(self, op_name: str) -> None:
+        if not torch.cuda.is_current_stream_capturing():
+            return
+        if self.pynccl_comm is not None:
+            return
+        raise RuntimeError(
+            f"CUDA graph capture requires pynccl for {op_name} on group "
+            f"{self.group_name!r}, but pynccl is not initialized."
+        )
+
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
         # Aiter's should_custom_ag still owns shape/layout validation:
@@ -880,6 +934,7 @@ class GroupCoordinator:
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.all_gather(output, input)
         else:
+            self._assert_pynccl_for_graph_capture("all_gather_into_tensor")
             torch.distributed.all_gather_into_tensor(
                 output, input, group=self.device_group
             )
@@ -923,6 +978,50 @@ class GroupCoordinator:
         else:
             pynccl_comm.cp_all_gather_into_tensor(output, input, stream=stream)
 
+    def _all_gather_into_tensor_list(
+        self,
+        output_tensor_list: List[torch.Tensor],
+        input_: torch.Tensor,
+    ) -> None:
+        """All-gather into a pre-allocated list via pynccl (CUDA-graph safe)."""
+        pynccl_comm = self.pynccl_comm
+        assert pynccl_comm is not None and not pynccl_comm.disabled
+
+        world_size = self.world_size
+        assert len(output_tensor_list) == world_size
+        sizes = [t.shape[0] for t in output_tensor_list]
+        assert input_.shape[0] == sizes[self.rank_in_group], (
+            f"all_gather list size mismatch on rank {self.rank_in_group}: "
+            f"input dim0={input_.shape[0]}, expected {sizes[self.rank_in_group]}"
+        )
+        for i, out in enumerate(output_tensor_list):
+            assert out.shape[1:] == input_.shape[1:], (
+                f"all_gather list trailing dims mismatch at index {i}: "
+                f"{out.shape[1:]=} vs {input_.shape[1:]=}"
+            )
+            assert out.is_contiguous(), (
+                f"all_gather list output at index {i} must be contiguous"
+            )
+
+        gather_sizes = None if all(s == sizes[0] for s in sizes) else sizes
+
+        contiguous_out = _try_contiguous_gather_buffer(output_tensor_list, sizes)
+        if contiguous_out is not None:
+            self.debug_check_symmetric_mempool(
+                self, {"output": contiguous_out}, "all_gather_into_tensor_list"
+            )
+            pynccl_comm.all_gather(contiguous_out, input_, sizes=gather_sizes)
+            return
+
+        self.debug_check_symmetric_mempool(
+            self,
+            {"output_0": output_tensor_list[0]},
+            "all_gather_into_tensor_list",
+        )
+        pynccl_comm.all_gather_into_list(
+            output_tensor_list, input_, sizes=gather_sizes
+        )
+
     def all_gather(
         self,
         input_: torch.Tensor,
@@ -943,6 +1042,14 @@ class GroupCoordinator:
                 return input_
 
         if output_tensor_list is not None:
+            pynccl_comm = self.pynccl_comm
+            if torch.cuda.is_current_stream_capturing() and pynccl_comm is not None:
+                with pynccl_comm.change_state(enable=True):
+                    self._all_gather_into_tensor_list(output_tensor_list, input_)
+                return None
+            self._assert_pynccl_for_graph_capture(
+                "all_gather(output_tensor_list=...)"
+            )
             # TODO(ch-wan): support other backends
             return torch.distributed.all_gather(
                 output_tensor_list, input_, group=self.device_group
@@ -1859,6 +1966,7 @@ def initialize_model_parallel(
     backend: Optional[str] = None,
     duplicate_tp_group: bool = False,
     enable_symm_mem: bool = False,
+    enable_cuda_graph: bool = False,
     recovered_rank: bool = False,
 ) -> None:
     """
@@ -2021,7 +2129,11 @@ def initialize_model_parallel(
             group_ranks,
             get_world_group().local_rank,
             backend,
-            use_pynccl=SYNC_TOKEN_IDS_ACROSS_TP or enable_symm_mem,
+            use_pynccl=(
+                SYNC_TOKEN_IDS_ACROSS_TP
+                or enable_symm_mem
+                or enable_cuda_graph
+            ),
             use_mscclpp_allreduce=False,
             use_custom_allreduce=False,
             use_torch_symm_mem_allreduce=False,
